@@ -4,12 +4,35 @@ linters:
   default: standard
   enable:
     - errorlint
+    - forbidigo
     - gocritic
     - gosec
     - misspell
     - revive
     - unconvert
     - unparam
+  settings:
+    forbidigo:
+      # Stdout belongs to the MCP protocol: a stray print breaks the server.
+      # forbidigo matches source text and cannot scope a pattern to a path,
+      # so os.Stdout is forbidden everywhere and exempted below for cmd/ and
+      # for tests.
+      forbid:
+        - pattern: ^fmt\.Print(f|ln)?$
+          msg: stdout is reserved for the MCP protocol; write to stderr or a passed-in writer
+        - pattern: ^print(ln)?$
+          msg: stdout is reserved for the MCP protocol; write to stderr or a passed-in writer
+        - pattern: ^os\.Stdout$
+          msg: only cmd/regreen may touch os.Stdout; it is reserved for the MCP protocol
+  exclusions:
+    rules:
+      # cmd/regreen owns the process's stdout, and tests may print freely
+      # (their output never reaches a server's stdout).
+      - path: ^cmd/
+        linters: [forbidigo]
+        text: os\.Stdout
+      - path: _test\.go$
+        linters: [forbidigo]
 
 formatters:
   enable:
