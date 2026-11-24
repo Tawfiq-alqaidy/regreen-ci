@@ -85,9 +85,11 @@ func (r *Repo) RemoteURL(ctx context.Context, remote string) (string, error) {
 }
 
 // Upstream returns the remote and the remote branch a local branch tracks.
-// ok is false when the branch has no upstream configured.
+// ok is false when the branch has no upstream configured or when the upstream
+// is a local branch (remote "."). A merge value that is not a valid branch
+// name is an error.
 func (r *Repo) Upstream(ctx context.Context, branch string) (remote, remoteBranch string, ok bool, err error) {
-	if err := requireName("branch", branch); err != nil {
+	if err := requireBranch("branch", branch); err != nil {
 		return "", "", false, err
 	}
 	remote, ok, err = r.configValue(ctx, "branch."+branch+".remote")
@@ -102,8 +104,17 @@ func (r *Repo) Upstream(ctx context.Context, branch string) (remote, remoteBranc
 	if !found || name == "" {
 		return "", "", false, fmt.Errorf("git config: branch.%s.merge is %q, not a branch", branch, merge)
 	}
+	// The value comes from agent-writable configuration and ends up in a
+	// refspec, so it must be a real branch name.
+	if err := requireBranch("upstream branch", name); err != nil {
+		return "", "", false, err
+	}
 	if err := requireName("remote", remote); err != nil {
 		return "", "", false, err
+	}
+	if remote == "." {
+		// The upstream is a local branch, not a remote one.
+		return "", "", false, nil
 	}
 	return remote, name, true, nil
 }
@@ -153,7 +164,7 @@ func parseLsRemote(out string) (branch, commit string, err error) {
 	if branch == "" {
 		return "", "", fmt.Errorf("git ls-remote: no default branch in the output")
 	}
-	if err := requireName("remote default branch", branch); err != nil {
+	if err := requireBranch("remote default branch", branch); err != nil {
 		return "", "", err
 	}
 	if commit == "" {
@@ -173,7 +184,7 @@ func (r *Repo) EnsureCommit(ctx context.Context, remote, branch, commit string) 
 	if err := requireName("remote", remote); err != nil {
 		return err
 	}
-	if err := requireName("branch", branch); err != nil {
+	if err := requireBranch("branch", branch); err != nil {
 		return err
 	}
 	if err := requireHex("commit", commit); err != nil {

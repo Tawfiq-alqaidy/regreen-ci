@@ -24,9 +24,9 @@ func TestLogTrailers(t *testing.T) {
 	want := []Commit{
 		{Hash: c5, Parents: []string{c4}},
 		{Hash: c4, Parents: []string{c3}},
-		{Hash: c3, Parents: []string{c2}, Fix: "last", Attempt: true},
-		{Hash: c2, Parents: []string{c1}, Fix: "fix-1", Attempt: true, Autofix: "gofmt"},
-		{Hash: c1, Parents: []string{first}, Fix: "fix-1", Attempt: true},
+		{Hash: c3, Parents: []string{c2}, Fix: "last", HasFix: true, Attempt: true},
+		{Hash: c2, Parents: []string{c1}, Fix: "fix-1", HasFix: true, Attempt: true, Autofix: "gofmt"},
+		{Hash: c1, Parents: []string{first}, Fix: "fix-1", HasFix: true, Attempt: true},
 		{Hash: first, Parents: nil},
 	}
 	if len(got) != len(want) {
@@ -35,7 +35,7 @@ func TestLogTrailers(t *testing.T) {
 	for i := range want {
 		g, w := got[i], want[i]
 		if g.Hash != w.Hash || strings.Join(g.Parents, ",") != strings.Join(w.Parents, ",") ||
-			g.Fix != w.Fix || g.Attempt != w.Attempt || g.Autofix != w.Autofix {
+			g.Fix != w.Fix || g.HasFix != w.HasFix || g.Attempt != w.Attempt || g.Autofix != w.Autofix {
 			t.Errorf("commit %d:\n got  %+v\n want %+v", i, g, w)
 		}
 	}
@@ -151,5 +151,31 @@ func TestParseLogRejectsMalformed(t *testing.T) {
 	}
 	if c, err := parseLog(""); err != nil || c != nil {
 		t.Errorf("empty = %v, %v", c, err)
+	}
+}
+
+func TestChainEmptyFixTrailerIsInTheChain(t *testing.T) {
+	tr := newTestRepo(t)
+	root := tr.Commit("feature work")
+	empty := tr.Commit("empty value\n\nRegreen-Fix:\nRegreen-Attempt: 1")
+	r := tr.open()
+	got, err := r.Log(bg, empty, 1)
+	if err != nil || len(got) != 1 || !got[0].HasFix || got[0].Fix != "" || !got[0].Attempt {
+		t.Fatalf("Log = %+v, %v", got, err)
+	}
+	ch, err := r.Chain(bg, empty)
+	if err != nil || ch.Root != root || ch.Attempts != 1 || len(ch.Commits) != 1 {
+		t.Fatalf("Chain = %+v, %v", ch, err)
+	}
+}
+
+func TestLogAndChainIgnoreHostileTrailerConfig(t *testing.T) {
+	tr := newTestRepo(t)
+	root := tr.Commit("feature work")
+	a1 := tr.Commit("attempt\n\nRegreen-Fix: f1\nRegreen-Attempt: 1")
+	tr.Git("config", "trailer.separators", "=")
+	ch, err := tr.open().Chain(bg, a1)
+	if err != nil || ch.Root != root || ch.Attempts != 1 || len(ch.Commits) != 1 || ch.Commits[0].Fix != "f1" {
+		t.Fatalf("Chain = %+v, %v", ch, err)
 	}
 }

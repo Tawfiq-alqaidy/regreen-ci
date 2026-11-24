@@ -50,6 +50,7 @@ func TestGitEnv(t *testing.T) {
 func TestScrubURLs(t *testing.T) {
 	cases := map[string]string{
 		"unable to access 'https://user:secret@example.com/r.git/': x": "unable to access 'https://example.com/r.git/': x",
+		"https://u:p@ss@host/x":                "https://host/x",
 		"ssh://git@host:22/r":                  "ssh://host:22/r",
 		"https://tok@h/a and https://u:p@h2/b": "https://h/a and https://h2/b",
 		"no url here, a@b.example":             "no url here, a@b.example",
@@ -116,5 +117,30 @@ func TestOpen(t *testing.T) {
 	}
 	if _, err := Open(context.Background(), tr.Origin); err == nil {
 		t.Error("Open of a bare repository succeeded")
+	}
+}
+
+func TestRequireBranch(t *testing.T) {
+	for _, ok := range []string{"main", "feature/x", "release-1.2", "a@b", "ünï"} {
+		if err := requireBranch("branch", ok); err != nil {
+			t.Errorf("%q rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		"", "-x", "main:refs/heads/x", "*", "a*b", "a?b", "a[b", "a\\b", "a^b", "a~1", "a b",
+		"a..b", "a@{u}", "@", "/a", "a/", "a//b", "a.", ".a", "a/.b", "a.lock", "a/b.lock/c", "a\x7fb", "a\nb",
+	} {
+		if err := requireBranch("branch", bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestTestHelpersIgnoreInheritedGitEnv(t *testing.T) {
+	t.Setenv("GIT_DIR", filepath.Join(t.TempDir(), "nonexistent"))
+	t.Setenv("GIT_WORK_TREE", t.TempDir())
+	tr := newTestRepo(t) // would fail or touch another repository if GIT_DIR leaked
+	if got := tr.Git("rev-parse", "--show-toplevel"); !samePath(t, got, tr.Dir) {
+		t.Errorf("toplevel = %q, want %q", got, tr.Dir)
 	}
 }

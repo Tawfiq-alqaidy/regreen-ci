@@ -18,7 +18,8 @@ const (
 type Commit struct {
 	Hash    string
 	Parents []string
-	Fix     string // value of the last Regreen-Fix trailer, "" if none
+	Fix     string // value of the last Regreen-Fix trailer, "" if none or empty
+	HasFix  bool   // has a Regreen-Fix trailer, even with an empty value; this decides chain membership
 	Attempt bool   // has a Regreen-Attempt trailer
 	Autofix string // value of Regreen-Autofix, "" if none
 }
@@ -27,17 +28,18 @@ type Commit struct {
 const maxChainWalk = 1000
 
 // logFields is how many NUL-separated fields logFormat prints per commit.
-const logFields = 5
+const logFields = 6
 
-// logFormat prints five fields per commit separated by NUL (with -z the
+// logFormat prints six fields per commit separated by NUL (with -z the
 // commit terminator is NUL too, so the output is a flat list of fields). A NUL
 // cannot occur inside a commit message, so a crafted message cannot shift the
 // fields. The trailers come from git's own trailer parser, which only reads
 // the last paragraph of the message, and git matches the keys without regard
-// to case. The Attempt field is printed without valueonly so that a trailer
-// with an empty value still counts as present.
+// to case. The presence fields for Fix and Attempt are printed without
+// valueonly so that a trailer with an empty value still counts as present.
 var logFormat = "--format=%H%x00%P%x00" +
 	"%(trailers:key=" + TrailerFix + ",valueonly,unfold,separator=%x1e)%x00" +
+	"%(trailers:key=" + TrailerFix + ",unfold,separator=%x1e)%x00" +
 	"%(trailers:key=" + TrailerAttempt + ",unfold,separator=%x1e)%x00" +
 	"%(trailers:key=" + TrailerAutofix + ",valueonly,unfold,separator=%x1e)"
 
@@ -50,7 +52,9 @@ func (r *Repo) Log(ctx context.Context, from string, limit int) ([]Commit, error
 	if limit < 1 {
 		return nil, fmt.Errorf("log: limit must be at least 1, got %d", limit)
 	}
-	out, err := r.git(ctx, "log", "--first-parent", "-z", "--max-count="+strconv.Itoa(limit),
+	// trailer.separators is read from configuration the agent can write; a
+	// value without ":" would hide every trailer, so it is pinned.
+	out, err := r.git(ctx, "-c", "trailer.separators=:", "log", "--first-parent", "-z", "--max-count="+strconv.Itoa(limit),
 		logFormat, "--end-of-options", from)
 	if err != nil {
 		return nil, err
@@ -72,8 +76,9 @@ func parseLog(out string) ([]Commit, error) {
 			Hash:    fields[i],
 			Parents: strings.Fields(fields[i+1]),
 			Fix:     lastValue(fields[i+2]),
-			Attempt: strings.TrimSpace(fields[i+3]) != "",
-			Autofix: lastValue(fields[i+4]),
+			HasFix:  strings.TrimSpace(fields[i+3]) != "",
+			Attempt: strings.TrimSpace(fields[i+4]) != "",
+			Autofix: lastValue(fields[i+5]),
 		}
 		if !isFullHex(c.Hash) {
 			return nil, fmt.Errorf("git log: unexpected commit name %q", c.Hash)
@@ -100,7 +105,7 @@ type Chain struct {
 }
 
 // Chain walks first parents from the commit from. A commit belongs to the
-// chain while it has a Regreen-Fix trailer; the first one without it is the
+// chain while it has a Regreen-Fix trailer (presence decides, not the value); the first one without it is the
 // Root. Hitting the walk cap of 1000 commits, or the start of history with
 // every commit still in the chain, is an error.
 func (r *Repo) Chain(ctx context.Context, from string) (Chain, error) {
@@ -113,7 +118,7 @@ func (r *Repo) Chain(ctx context.Context, from string) (Chain, error) {
 		if i == maxChainWalk {
 			break
 		}
-		if c.Fix == "" {
+		if !c.HasFix {
 			ch.Root = c.Hash
 			return ch, nil
 		}

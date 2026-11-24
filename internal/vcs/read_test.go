@@ -130,6 +130,20 @@ func TestUpstream(t *testing.T) {
 	}
 }
 
+func TestUpstreamHostileConfig(t *testing.T) {
+	tr := newTestRepo(t)
+	r := tr.open()
+	tr.Git("config", "branch.main.merge", "refs/heads/main:refs/heads/hijack")
+	if _, _, ok, err := r.Upstream(bg, "main"); err == nil || ok {
+		t.Errorf("hostile merge value: ok=%v err=%v", ok, err)
+	}
+	tr.Git("config", "branch.main.merge", "refs/heads/main")
+	tr.Git("config", "branch.main.remote", ".")
+	if _, _, ok, err := r.Upstream(bg, "main"); err != nil || ok {
+		t.Errorf("local upstream: ok=%v err=%v, want ok=false and no error", ok, err)
+	}
+}
+
 func TestRemoteDefault(t *testing.T) {
 	tr := newTestRepo(t)
 	r := tr.open()
@@ -159,6 +173,7 @@ func TestParseLsRemote(t *testing.T) {
 		"not a head":  "ref: refs/tags/v1\tHEAD\n" + sha + "\tHEAD\n",
 		"upper sha":   "ref: refs/heads/trunk\tHEAD\n" + strings.ToUpper(sha) + "\tHEAD\n",
 		"dash branch": "ref: refs/heads/-x\tHEAD\n" + sha + "\tHEAD\n",
+		"refspec":     "ref: refs/heads/a:refs/heads/b\tHEAD\n" + sha + "\tHEAD\n",
 	} {
 		if _, _, err := parseLsRemote(in); err == nil {
 			t.Errorf("%s: parsed without error", name)
@@ -199,7 +214,7 @@ func TestEnsureCommit(t *testing.T) {
 		t.Error("unknown commit succeeded")
 	}
 	for _, c := range []struct{ remote, branch, commit string }{
-		{"-x", "main", next}, {"origin", "-x", next}, {"origin", "main", "HEAD"}, {"origin", "", next},
+		{"-x", "main", next}, {"origin", "-x", next}, {"origin", "main:refs/heads/x", next}, {"origin", "main", "HEAD"}, {"origin", "", next},
 	} {
 		if err := r.EnsureCommit(bg, c.remote, c.branch, c.commit); err == nil {
 			t.Errorf("EnsureCommit(%q, %q, %q) succeeded", c.remote, c.branch, c.commit)
@@ -335,5 +350,27 @@ func TestIsAncestorAndTreeOf(t *testing.T) {
 	}
 	if _, err := r.TreeOf(bg, "HEAD"); err == nil {
 		t.Error("revision syntax accepted")
+	}
+}
+
+func TestEnsureCommitCannotWriteRefsThroughBranchName(t *testing.T) {
+	tr := newTestRepo(t)
+	other := filepath.Join(t.TempDir(), "other")
+	runGit(t, filepath.Dir(other), "clone", "-q", tr.Origin, other)
+	r, err := Open(bg, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.Write("new.txt", "x")
+	next := tr.Commit("next")
+	tr.Git("push", "-q", "origin", "main")
+	before := runGit(t, other, "for-each-ref")
+	for _, branch := range []string{"main:refs/heads/x", "main:refs/heads/main", "*", "refs/heads/*:refs/heads/*"} {
+		if err := r.EnsureCommit(bg, "origin", branch, next); err == nil {
+			t.Errorf("branch %q accepted", branch)
+		}
+	}
+	if got := runGit(t, other, "for-each-ref"); got != before {
+		t.Errorf("refs changed:\nbefore:\n%s\nafter:\n%s", before, got)
 	}
 }

@@ -200,10 +200,11 @@ func firstLine(s string) string {
 	return strings.TrimSpace(line)
 }
 
-var urlUserinfo = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]*@`)
+var urlUserinfo = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^/\s]*@`)
 
 // scrubURLs removes userinfo from anything that looks like a URL:
-// scheme://user:pass@host becomes scheme://host.
+// scheme://user:pass@host becomes scheme://host. The match runs to the last
+// "@" before the first "/", because a password may itself contain "@".
 func scrubURLs(s string) string {
 	return urlUserinfo.ReplaceAllString(s, "$1")
 }
@@ -253,6 +254,29 @@ func requireName(what, s string) error {
 	for _, c := range s {
 		if c < 0x20 || c == 0x7f {
 			return fmt.Errorf("%s contains a control character", what)
+		}
+	}
+	return nil
+}
+
+// requireBranch accepts only a valid branch name under the rules of
+// git check-ref-format. A branch name is placed into a refspec, so a value
+// such as "main:refs/heads/x" (a destination) or "*" (a pattern) must never
+// get through.
+func requireBranch(what, s string) error {
+	if err := requireName(what, s); err != nil {
+		return err
+	}
+	bad := func() error { return fmt.Errorf("%s %q is not a valid branch name", what, s) }
+	if s == "@" || strings.ContainsAny(s, " ~^:?*[\\") || strings.Contains(s, "..") ||
+		strings.Contains(s, "@{") || strings.Contains(s, "//") ||
+		strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") ||
+		strings.HasSuffix(s, ".") || strings.ContainsRune(s, 0x7f) {
+		return bad()
+	}
+	for _, part := range strings.Split(s, "/") {
+		if strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return bad()
 		}
 	}
 	return nil

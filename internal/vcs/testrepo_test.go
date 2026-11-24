@@ -45,6 +45,7 @@ func runGit(t *testing.T, dir string, args ...string) string {
 	}, args...)
 	cmd := exec.Command("git", full...) //nolint:gosec // G204: test helper running git with test-chosen arguments
 	cmd.Dir = dir
+	cmd.Env = gitEnv(os.Environ())
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -132,6 +133,7 @@ func runGitInput(t *testing.T, dir, input string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...) //nolint:gosec // G204: test helper running git with test-chosen arguments
 	cmd.Dir = dir
+	cmd.Env = gitEnv(os.Environ())
 	cmd.Stdin = strings.NewReader(input)
 	out, err := cmd.Output()
 	if err != nil {
