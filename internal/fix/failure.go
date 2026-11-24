@@ -47,9 +47,8 @@ func (s *Service) GetFailure(ctx context.Context, failureID string) (FailureResu
 	if err != nil {
 		return FailureResult{}, err
 	}
-	if fc.alreadyPushed != "" {
-		return FailureResult{}, fmt.Errorf("the fix for this failure was already pushed as commit %s; call wait_for_ci with commit %s",
-			fc.alreadyPushed, fc.alreadyPushed)
+	if err := fc.usable(); err != nil {
+		return FailureResult{}, err
 	}
 	f := fc.failure
 	pol := fc.cfg.Policy

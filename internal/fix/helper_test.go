@@ -22,10 +22,18 @@ import (
 // test run.
 const helperEnv = "REGREEN_TEST_HELPER"
 
+// helperArg, as the first argument, also marks a helper process. Commands
+// built with markedHelperCommand need no environment variable, so the tests
+// that use them can run in parallel (t.Setenv rules that out).
+const helperArg = "regreen-test-helper"
+
 // TestMain runs the test binary as a helper command when helperEnv is set,
 // and otherwise points git at an empty global and system configuration so no
 // test reads the developer's own git settings.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 2 && os.Args[1] == helperArg {
+		os.Exit(runHelper(os.Args[2], os.Args[3:]))
+	}
 	if os.Getenv(helperEnv) == "1" && len(os.Args) > 1 {
 		os.Exit(runHelper(os.Args[1], os.Args[2:]))
 	}
@@ -100,6 +108,49 @@ func runHelper(mode string, args []string) int {
 			return 2
 		}
 		return 0
+	case "fail-if-contains":
+		// args: file, words... Fails, naming the file, while it holds a word.
+		data, err := os.ReadFile(args[0]) //nolint:gosec // G703: test helper reads the file the test named
+		if err != nil {
+			fmt.Println(err)
+			return 1
+		}
+		failed := false
+		for _, w := range args[1:] {
+			if strings.Contains(string(data), w) {
+				fmt.Printf("%s:1:1: contains %s\n", args[0], w)
+				failed = true
+			}
+		}
+		if failed {
+			return 1
+		}
+		return 0
+	case "replace":
+		// args: file, old, new. Rewrites every old to new.
+		data, err := os.ReadFile(args[0]) //nolint:gosec // G703: test helper reads the file the test named
+		if err != nil {
+			fmt.Println(err)
+			return 1
+		}
+		if err := os.WriteFile(args[0], []byte(strings.ReplaceAll(string(data), args[1], args[2])), 0o600); err != nil { //nolint:gosec // G703: test helper
+			fmt.Println(err)
+			return 1
+		}
+		return 0
+	case "write":
+		// args: file, content. Writes the file, creating its directory.
+		_ = os.MkdirAll(filepath.Dir(args[0]), 0o750)                         //nolint:gosec // G703: test helper
+		if err := os.WriteFile(args[0], []byte(args[1]), 0o600); err != nil { //nolint:gosec // G703: test helper
+			fmt.Println(err)
+			return 1
+		}
+		return 0
+	case "write-and-sleep":
+		// args: file, content. Writes the file, then hangs.
+		_ = os.WriteFile(args[0], []byte(args[1]), 0o600) //nolint:gosec // G703: test helper
+		time.Sleep(time.Minute)
+		return 0
 	case "write-file-later":
 		time.Sleep(1500 * time.Millisecond)
 		_ = os.WriteFile(args[0], []byte("too late"), 0o600) //nolint:gosec // G703: test helper writes the marker the test named
@@ -119,6 +170,12 @@ func helperCommand(mode string, args ...string) string {
 		parts = append(parts, `"`+a+`"`)
 	}
 	return strings.Join(parts, " ")
+}
+
+// markedHelperCommand is helperCommand with helperArg first, so it runs the
+// helper without helperEnv.
+func markedHelperCommand(mode string, args ...string) string {
+	return helperCommand(helperArg, append([]string{mode}, args...)...)
 }
 
 // testRemoteURL is the remote every test repository uses: an scp-like

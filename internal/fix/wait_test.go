@@ -362,7 +362,7 @@ func TestWaitForCIPendingUntilTheBudgetEnds(t *testing.T) {
 	t.Parallel()
 	tr := newTestRepo(t, defaultConfig)
 	c := tr.FailingCommit("feature")
-	e := newTestEnv(t, tr, func(o *Options) { o.WaitBudget = 100 * time.Millisecond })
+	e := newTestEnv(t, tr, func(o *Options) { o.WaitBudget = 500 * time.Millisecond })
 	e.prov.script(c, replyStatus(ci.StatusNoRuns, c), replyStatus(ci.StatusPending, c))
 	var progress []string
 	ctx := WithProgress(context.Background(), func(m string) { progress = append(progress, m) })
@@ -371,7 +371,7 @@ func TestWaitForCIPendingUntilTheBudgetEnds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took < 100*time.Millisecond || took > 2*time.Second {
+	if took := time.Since(start); took < 500*time.Millisecond || took > 3*time.Second {
 		t.Fatalf("returned after %v", took)
 	}
 	if res.Status != "pending" || res.Fixable || !strings.Contains(res.Message, "wait_for_ci again") {
@@ -421,11 +421,14 @@ func TestWaitForCIProviderErrorsKeepPolling(t *testing.T) {
 	}
 }
 
+// The budgets in these tests are generous because the suite also runs
+// helper processes in parallel; a short budget can expire before the first
+// poll under that load.
 func TestWaitForCINeverReportsGreenOnError(t *testing.T) {
 	t.Parallel()
 	tr := newTestRepo(t, defaultConfig)
 	c := tr.FailingCommit("feature")
-	e := newTestEnv(t, tr, func(o *Options) { o.WaitBudget = 80 * time.Millisecond })
+	e := newTestEnv(t, tr, func(o *Options) { o.WaitBudget = 500 * time.Millisecond })
 	e.prov.script(c, replyErr(errors.New("api down")))
 	_, err := e.svc.WaitForCI(context.Background(), c)
 	if err == nil || !strings.Contains(err.Error(), "api down") {
@@ -437,7 +440,7 @@ func TestWaitForCIErrorAfterPendingReturnsPending(t *testing.T) {
 	t.Parallel()
 	tr := newTestRepo(t, defaultConfig)
 	c := tr.FailingCommit("feature")
-	e := newTestEnv(t, tr, func(o *Options) { o.WaitBudget = 80 * time.Millisecond })
+	e := newTestEnv(t, tr, func(o *Options) { o.WaitBudget = 500 * time.Millisecond })
 	e.prov.script(c, replyStatus(ci.StatusPending, c), replyErr(errors.New("api down")))
 	res, err := e.svc.WaitForCI(context.Background(), c)
 	if err != nil || res.Status != "pending" {

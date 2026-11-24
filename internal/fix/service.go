@@ -83,6 +83,11 @@ type Service struct {
 	statuses map[string]ci.CommitStatus
 	// rootFiles caches rootErrorFiles by repoKey+root.
 	rootFiles map[string][]string
+	// submitted holds the attempt commits SubmitFix made in this process,
+	// by repoKey+hash. Only these are pushed again without being judged
+	// again; an attempt commit found in a workdir but not made here may be
+	// the agent's own forgery.
+	submitted map[string]bool
 }
 
 // New checks o, fills in defaults and returns a Service. It creates the
@@ -128,6 +133,7 @@ func New(o Options) (*Service, error) {
 		failureCommits: map[string]string{},
 		statuses:       map[string]ci.CommitStatus{},
 		rootFiles:      map[string][]string{},
+		submitted:      map[string]bool{},
 	}, nil
 }
 
@@ -454,12 +460,30 @@ type fixContext struct {
 	// alreadyPushed is the commit that already holds the pushed fix for
 	// this failure (a retry after a lost submit_fix reply); "" otherwise.
 	alreadyPushed string
+	head          string // the workdir HEAD when resolve ran
+	// historyErr is set when the workdir HEAD is neither commit nor reached
+	// from it through Regreen-Fix commits only (A8): an agent's own commit or
+	// another checkout. GetFailure and ApplyAutofix return it; SubmitFix
+	// rejects the submission and counts it.
+	historyErr error
+}
+
+// usable returns the error a tool that edits or describes the failure
+// gives when the context is not one to work on: the fix was already pushed,
+// or the workdir history is not a chain of fixes.
+func (fc *fixContext) usable() error {
+	if fc.alreadyPushed != "" {
+		return fmt.Errorf("the fix for this failure was already pushed as commit %s; call wait_for_ci with commit %s",
+			fc.alreadyPushed, fc.alreadyPushed)
+	}
+	return fc.historyErr
 }
 
 // resolve turns a failure ID from the agent into the context of the failure
 // it names. The provider rebuilds the step and its commit from its own
-// records; that commit must be claimed with a workdir whose HEAD is the
-// commit or a fix of it (Notes for M3 #1, A8).
+// records; that commit must be claimed with a workdir. A workdir HEAD that
+// is neither the commit nor a fix of it (Notes for M3 #1, A8) is reported
+// in historyErr rather than as an error, so that SubmitFix can count it.
 func (s *Service) resolve(ctx context.Context, failureID string) (*fixContext, error) {
 	if failureID == "" {
 		return nil, errors.New("failure_id is empty")
@@ -512,12 +536,18 @@ func (s *Service) resolve(ctx context.Context, failureID string) (*fixContext, e
 	if err != nil {
 		return nil, fmt.Errorf("read the workdir HEAD: %w", err)
 	}
-	if ok, err := descendsThroughFixes(ctx, work, commit, head); err != nil {
+	historyOK, err := descendsThroughFixes(ctx, work, commit, head)
+	if err != nil {
 		return nil, fmt.Errorf("check the workdir history: %w", err)
-	} else if !ok {
-		return nil, fmt.Errorf("the workdir %s is at %s, which is neither commit %s nor a regreen fix of it; call wait_for_ci again", dir, head, commit)
 	}
-	alreadyPushed, err := s.checkTip(ctx, work, claim, failureID, commit, head)
+	var historyErr error
+	tipHead := head
+	if !historyOK {
+		historyErr = fmt.Errorf("the workdir %s is at %s, which is neither commit %s nor a regreen fix of it; call wait_for_ci again", dir, head, commit)
+		// A HEAD that is not a fix of commit is never the pushed fix.
+		tipHead = commit
+	}
+	alreadyPushed, err := s.checkTip(ctx, work, claim, failureID, commit, tipHead)
 	if err != nil {
 		return nil, err
 	}
@@ -562,6 +592,8 @@ func (s *Service) resolve(ctx context.Context, failureID string) (*fixContext, e
 		errorFiles:    errorFiles,
 		attemptsUsed:  chain.Attempts + rejections,
 		alreadyPushed: alreadyPushed,
+		head:          head,
+		historyErr:    historyErr,
 	}, nil
 }
 

@@ -1,0 +1,243 @@
+package fix
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+
+	"github.com/Tawfiq-alqaidy/regreen-ci/internal/config"
+	"github.com/Tawfiq-alqaidy/regreen-ci/internal/policy"
+	"github.com/Tawfiq-alqaidy/regreen-ci/internal/vcs"
+)
+
+// The values of AutofixResult.Status.
+const (
+	autofixFixed        = "fixed"
+	autofixPartial      = "partially_fixed"
+	autofixNoFixCommand = "no_fix_command"
+	autofixUnchanged    = "unchanged"
+)
+
+// nextStepEditAndSubmit ends the message when the check still fails.
+const nextStepEditAndSubmit = "Next: edit the remaining problems inside the workdir, then call submit_fix."
+
+// AutofixResult is the outcome of running a check's fix command.
+// RemainingErrors is the check's own output and is untrusted text.
+type AutofixResult struct {
+	Status          string // "fixed" | "partially_fixed" | "no_fix_command" | "unchanged"
+	Check, Commit   string // Commit: the autofix commit, "" if none
+	RemainingErrors string // trimmed output of the re-run check when it still fails
+	Truncated       bool
+	Workdir         string
+	Message         string
+}
+
+// ApplyAutofix runs the fix command of the check failureID belongs to in
+// the workdir, then the check itself. Changes that stay within the policy
+// (judged as one diff from the failing commit, attempts aside) are committed
+// with Regreen-Fix and Regreen-Autofix trailers; changes that break it are
+// discarded. Nothing is pushed and no attempt is counted. It must run before
+// any manual edit: a workdir with changes is refused, so that the agent's
+// edits never end up in the autofix commit.
+func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := checkTrailerValue(failureID); err != nil {
+		return AutofixResult{}, err
+	}
+	fc, err := s.resolve(ctx, failureID)
+	if err != nil {
+		return AutofixResult{}, err
+	}
+	if err := fc.usable(); err != nil {
+		return AutofixResult{}, err
+	}
+	res := AutofixResult{Check: fc.failure.Check, Workdir: fc.claim.Workdir}
+	if !fc.failure.Fixable {
+		res.Status = autofixNoFixCommand
+		res.Message = "No check configured in regreen.yml matched this failed step, so there is no fix command, " +
+			"and regreen will not fix this failure. Do not edit anything for it; report it to the developer."
+		return res, nil
+	}
+	check, ok := findCheck(fc.cfg, fc.failure.Check)
+	if !ok || check.Fix == "" {
+		res.Status = autofixNoFixCommand
+		res.Message = fmt.Sprintf("Check %q has no fix command in regreen.yml. Next: edit the files inside the workdir %s, then call submit_fix.",
+			fc.failure.Check, res.Workdir)
+		return res, nil
+	}
+
+	work := fc.work
+	clean, err := work.IsClean(ctx)
+	if err != nil {
+		return AutofixResult{}, fmt.Errorf("check the workdir for changes: %w", err)
+	}
+	if !clean {
+		return AutofixResult{}, fmt.Errorf("the workdir %s has uncommitted changes; apply_autofix runs before any manual edit, "+
+			"so that your edits never end up in the autofix commit. Call submit_fix with your edits instead, or discard them and call apply_autofix again",
+			res.Workdir)
+	}
+
+	// From here on the workdir was clean, so discarding every change only
+	// throws away what the commands did.
+	s.progress(ctx, "running the fix command of check "+strconv.Quote(check.Name))
+	fixRes, err := s.runCommand(ctx, work.Dir(), check.Fix)
+	if err != nil {
+		s.discard(ctx, work)
+		return AutofixResult{}, fmt.Errorf("run the fix command of check %q: %w", check.Name, err)
+	}
+	s.log.InfoContext(ctx, "fix command ran",
+		slog.String("check", strconv.Quote(check.Name)),
+		slog.Int("exit_code", fixRes.ExitCode),
+		slog.Bool("timed_out", fixRes.TimedOut),
+		slog.String("output", strconv.Quote(fixRes.Output)))
+	if fixRes.TimedOut {
+		s.discard(ctx, work)
+		return AutofixResult{}, fmt.Errorf("the fix command of check %q timed out after %v; its changes were discarded",
+			check.Name, s.o.CommandTimeout)
+	}
+	s.progress(ctx, "re-running check "+strconv.Quote(check.Name))
+	runRes, err := s.runCommand(ctx, work.Dir(), check.Run)
+	if err != nil {
+		s.discard(ctx, work)
+		return AutofixResult{}, fmt.Errorf("run check %q: %w", check.Name, err)
+	}
+	if runRes.TimedOut {
+		s.discard(ctx, work)
+		return AutofixResult{}, fmt.Errorf("check %q timed out after %v; the fix command's changes were discarded",
+			check.Name, s.o.CommandTimeout)
+	}
+	passes := runRes.ExitCode == 0
+	if !passes {
+		s.log.InfoContext(ctx, "check still fails after the fix command",
+			slog.String("check", strconv.Quote(check.Name)),
+			slog.String("output", strconv.Quote(runRes.Output)))
+	}
+
+	if unchanged, err := work.IsClean(ctx); err != nil {
+		s.discard(ctx, work)
+		return AutofixResult{}, fmt.Errorf("check the workdir for changes: %w", err)
+	} else if unchanged {
+		res.Status = autofixUnchanged
+		if passes {
+			res.Message = fmt.Sprintf("The fix command of check %q changed nothing, and the check passes locally. Next: call submit_fix.", check.Name)
+		} else {
+			res.RemainingErrors, res.Truncated = runRes.Output, runRes.Truncated
+			res.Message = fmt.Sprintf("The fix command of check %q changed nothing, and the check still fails locally (see remaining_errors). %s",
+				check.Name, nextStepEditAndSubmit)
+		}
+		return res, nil
+	}
+
+	if err := work.StageAll(ctx); err != nil {
+		s.discard(ctx, work)
+		return AutofixResult{}, fmt.Errorf("stage the fix command's changes: %w", err)
+	}
+	tree, err := work.WriteTree(ctx)
+	if err != nil {
+		s.discard(ctx, work)
+		return AutofixResult{}, fmt.Errorf("write the tree: %w", err)
+	}
+	// Attempts are not judged here: an autofix is not an attempt.
+	reasons, err := s.judge(ctx, fc, tree, 0)
+	if err != nil {
+		s.discard(ctx, work)
+		return AutofixResult{}, err
+	}
+	if len(reasons) > 0 {
+		s.discard(ctx, work)
+		res.Status = autofixUnchanged
+		res.Message = fmt.Sprintf("The fix command's changes break the policy and were discarded:\n%s\nThis does not count as an attempt. "+
+			"Next: edit the files inside the workdir %s yourself, then call submit_fix.", formatReasons(reasons), res.Workdir)
+		return res, nil
+	}
+	hash, err := work.Commit(ctx, tree, vcs.CommitOptions{Message: autofixMessage(check.Name, failureID)})
+	if err != nil {
+		s.discard(ctx, work)
+		return AutofixResult{}, fmt.Errorf("commit the fix command's changes: %w", err)
+	}
+	s.log.InfoContext(ctx, "autofix committed",
+		slog.String("check", strconv.Quote(check.Name)), slog.String("commit", hash), slog.Bool("check_passes", passes))
+	res.Commit = hash
+	if passes {
+		res.Status = autofixFixed
+		res.Message = fmt.Sprintf("The fix command of check %q fixed the check locally and its changes are committed as %s (not pushed). "+
+			"Next: call submit_fix to validate and push.", check.Name, hash)
+		return res, nil
+	}
+	res.Status = autofixPartial
+	res.RemainingErrors, res.Truncated = runRes.Output, runRes.Truncated
+	res.Message = fmt.Sprintf("The fix command of check %q changed files, committed as %s (not pushed), but the check still fails "+
+		"locally (see remaining_errors). %s", check.Name, hash, nextStepEditAndSubmit)
+	return res, nil
+}
+
+// findCheck returns the check called name.
+func findCheck(cfg *config.Repo, name string) (config.Check, bool) {
+	for _, c := range cfg.Checks {
+		if c.Name == name {
+			return c, true
+		}
+	}
+	return config.Check{}, false
+}
+
+// discard throws away every change in a workdir that was clean before the
+// commands ran. It runs even when ctx has ended, since leaving a command's
+// half-done changes behind would mix them into the agent's edits. A failure
+// is only logged; the caller is already returning a result or an error.
+func (s *Service) discard(ctx context.Context, work *vcs.Repo) {
+	if err := work.RestoreClean(context.WithoutCancel(ctx)); err != nil {
+		s.log.WarnContext(ctx, "could not discard the fix command's changes",
+			slog.String("workdir", work.Dir()), slog.String("error", strconv.Quote(err.Error())))
+	}
+}
+
+// judge applies the full policy to the cumulative diff from the failing
+// commit to tree (decision M2) and returns every reason it is not allowed.
+// A diff too large for git or one the parser cannot read is a reason, not an
+// error.
+func (s *Service) judge(ctx context.Context, fc *fixContext, tree string, attemptsUsed int) ([]Reason, error) {
+	patch, err := fc.work.DiffTrees(ctx, fc.commit, tree)
+	if errors.Is(err, vcs.ErrDiffTooLarge) {
+		return []Reason{{Rule: policy.RuleInvalidDiff, Message: fmt.Sprintf("the diff is larger than %d bytes", vcs.MaxDiffBytes)}}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("diff the fix: %w", err)
+	}
+	diff, err := policy.ParseUnifiedDiff(patch)
+	if err != nil {
+		return []Reason{{Rule: policy.RuleInvalidDiff, Message: err.Error()}}, nil
+	}
+	v := policy.Evaluate(policy.Input{
+		Diff:         diff,
+		Rules:        fc.cfg.Policy,
+		ErrorFiles:   fc.errorFiles,
+		AttemptsUsed: attemptsUsed,
+	})
+	reasons := make([]Reason, 0, len(v.Reasons))
+	for _, r := range v.Reasons {
+		reasons = append(reasons, Reason(r))
+	}
+	return reasons, nil
+}
+
+// formatReasons lists reasons one per line for a message.
+func formatReasons(reasons []Reason) string {
+	lines := make([]string, len(reasons))
+	for i, r := range reasons {
+		where := ""
+		switch {
+		case r.File != "" && r.Line > 0:
+			where = fmt.Sprintf(" (%s:%d)", strconv.Quote(r.File), r.Line)
+		case r.File != "":
+			where = " (" + strconv.Quote(r.File) + ")"
+		}
+		lines[i] = "- " + r.Rule + where + ": " + r.Message
+	}
+	return strings.Join(lines, "\n")
+}
