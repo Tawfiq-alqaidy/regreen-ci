@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,6 +27,12 @@ const (
 	// claimTTL bounds how long a claim blocks a commit. A claim older than this
 	// is dropped on the next write and ignored on reads.
 	claimTTL = 30 * 24 * time.Hour
+	// futureSlack is how far ahead of now a timestamp may be before it counts
+	// as forged: a far-future date would otherwise never expire.
+	futureSlack = 24 * time.Hour
+	// maxFileSize caps how much of the state file is read. The agent can write
+	// to it, so an enormous file must not exhaust memory.
+	maxFileSize = 4 << 20
 )
 
 // Claim records that regreen took on a failing commit.
@@ -37,9 +44,16 @@ type Claim struct {
 	Mode      string    `json:"mode,omitempty"`    // "in_place" or "worktree"
 }
 
+// rejection is the soft count for one failure root. It ages on its own so a
+// repo that was never claimed can still hit the cap.
+type rejection struct {
+	Count     int       `json:"count"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 type repoState struct {
-	Claims     map[string]Claim `json:"claims,omitempty"`
-	Rejections map[string]int   `json:"rejections,omitempty"`
+	Claims     map[string]Claim     `json:"claims,omitempty"`
+	Rejections map[string]rejection `json:"rejections,omitempty"`
 }
 
 type fileState struct {
@@ -90,7 +104,7 @@ func Open(dir string) (*Store, error) {
 	}
 	resolved := resolveExisting(abs)
 	if root, found := findGit(resolved); found {
-		return nil, fmt.Errorf("state must live outside the repository (%s is inside the working tree at %s)", dir, root)
+		return nil, fmt.Errorf("state must live outside the repository: %s is inside the git working tree rooted at %s (set REGREEN_STATE_DIR to use another location)", dir, root)
 	}
 	if err := os.MkdirAll(abs, 0o700); err != nil {
 		return nil, fmt.Errorf("create state directory: %w", err)
@@ -139,6 +153,10 @@ func (s *Store) Path() string { return s.path }
 // Claim records c for commit in repo, replacing any earlier claim.
 func (s *Store) Claim(repo, commit string, c Claim) error {
 	return s.update(func(st *fileState) {
+		if c.ClaimedAt.IsZero() {
+			// A zero time would look 2000+ years old and be pruned at once.
+			c.ClaimedAt = s.now()
+		}
 		r := st.Repos[repo]
 		if r.Claims == nil {
 			r.Claims = map[string]Claim{}
@@ -153,9 +171,12 @@ func (s *Store) Claim(repo, commit string, c Claim) error {
 func (s *Store) Lookup(repo, commit string) (Claim, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := s.load()
+	st, err := s.load()
+	if err != nil {
+		return Claim{}, false, err
+	}
 	c, ok := st.Repos[repo].Claims[commit]
-	if !ok || s.expired(c) {
+	if !ok || s.stale(c.ClaimedAt) {
 		return Claim{}, false, nil
 	}
 	return c, true, nil
@@ -169,17 +190,21 @@ func (s *Store) IsClaimed(repo, commit string) (bool, error) {
 }
 
 // AddRejection counts one rejected submission against the failure rooted at
-// root and returns the new count. Counts live with their repo's claims, so a
-// repo with no claims left loses them on the next write.
+// root and returns the new count. A count expires 30 days after its last
+// increment, independently of claims.
 func (s *Store) AddRejection(repo, root string) (int, error) {
 	n := 0
 	err := s.update(func(st *fileState) {
 		r := st.Repos[repo]
 		if r.Rejections == nil {
-			r.Rejections = map[string]int{}
+			r.Rejections = map[string]rejection{}
 		}
-		n = max(r.Rejections[root], 0) + 1
-		r.Rejections[root] = n
+		prev := r.Rejections[root]
+		if s.stale(prev.UpdatedAt) {
+			prev.Count = 0
+		}
+		n = max(prev.Count, 0) + 1
+		r.Rejections[root] = rejection{Count: n, UpdatedAt: s.now()}
 		st.Repos[repo] = r
 	})
 	if err != nil {
@@ -192,17 +217,33 @@ func (s *Store) AddRejection(repo, root string) (int, error) {
 func (s *Store) Rejections(repo, root string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return max(s.load().Repos[repo].Rejections[root], 0), nil
+	st, err := s.load()
+	if err != nil {
+		return 0, err
+	}
+	r := st.Repos[repo].Rejections[root]
+	if s.stale(r.UpdatedAt) {
+		return 0, nil
+	}
+	return max(r.Count, 0), nil
 }
 
-func (s *Store) expired(c Claim) bool { return s.now().Sub(c.ClaimedAt) > claimTTL }
+// stale reports whether a timestamp is past its 30-day life or implausibly far
+// in the future.
+func (s *Store) stale(t time.Time) bool {
+	now := s.now()
+	return now.Sub(t) > claimTTL || t.After(now.Add(futureSlack))
+}
 
 // update applies fn to the current state, prunes, and writes it back
 // atomically.
 func (s *Store) update(fn func(*fileState)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := s.load()
+	st, err := s.load()
+	if err != nil {
+		return err
+	}
 	fn(&st)
 	s.prune(&st)
 	return s.write(st)
@@ -211,36 +252,50 @@ func (s *Store) update(fn func(*fileState)) error {
 func (s *Store) prune(st *fileState) {
 	for name, r := range st.Repos {
 		for sha, c := range r.Claims {
-			if s.expired(c) {
+			if s.stale(c.ClaimedAt) {
 				delete(r.Claims, sha)
 			}
 		}
-		if len(r.Claims) == 0 {
+		for root, rej := range r.Rejections {
+			if s.stale(rej.UpdatedAt) {
+				delete(r.Rejections, root)
+			}
+		}
+		if len(r.Claims) == 0 && len(r.Rejections) == 0 {
 			delete(st.Repos, name)
 		}
 	}
 }
 
-// load never fails: a missing file is an empty state, and a file that cannot
-// be used is moved aside so it can be inspected, then treated as empty.
-func (s *Store) load() fileState {
+// load treats a missing file as empty state. Content that cannot be used
+// (unparsable, oversized, another version) is moved aside so it can be
+// inspected, then treated as empty. A real read error (permissions, I/O) is
+// returned and the file is left alone, since moving it would hide a problem
+// the user can fix.
+func (s *Store) load() (fileState, error) {
 	empty := fileState{Version: fileVersion, Repos: map[string]repoState{}}
-	b, err := os.ReadFile(s.path)
+	f, err := os.Open(s.path)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			s.moveAside()
+		if errors.Is(err, os.ErrNotExist) {
+			return empty, nil
 		}
-		return empty
+		return empty, fmt.Errorf("read state: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, maxFileSize+1))
+	if err != nil {
+		return empty, fmt.Errorf("read state: %w", err)
 	}
 	var st fileState
-	if err := json.Unmarshal(b, &st); err != nil || st.Version != fileVersion {
+	if len(b) > maxFileSize || json.Unmarshal(b, &st) != nil || st.Version != fileVersion {
+		_ = f.Close() // Windows cannot rename an open file
 		s.moveAside()
-		return empty
+		return empty, nil
 	}
 	if st.Repos == nil {
 		st.Repos = map[string]repoState{}
 	}
-	return st
+	return st, nil
 }
 
 // moveAside is best effort. If the rename fails the next write replaces the

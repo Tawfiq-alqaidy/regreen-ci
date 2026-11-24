@@ -92,8 +92,9 @@ func TestOpenRefusesGitWorkingTree(t *testing.T) {
 		}
 		// The directory does not exist yet and sits two levels below the repo.
 		_, err := Open(filepath.Join(root, "sub", "state"))
-		if err == nil || !strings.Contains(err.Error(), "outside the repository") {
-			t.Fatalf("gitIsFile=%v: err = %v, want outside-the-repository error", gitIsFile, err)
+		if err == nil || !strings.Contains(err.Error(), "outside the repository") ||
+			!strings.Contains(err.Error(), "REGREEN_STATE_DIR") || !strings.Contains(err.Error(), "rooted at") {
+			t.Fatalf("gitIsFile=%v: err = %v, want outside-the-repository error naming the root and REGREEN_STATE_DIR", gitIsFile, err)
 		}
 		if _, statErr := os.Stat(filepath.Join(root, "sub")); !os.IsNotExist(statErr) {
 			t.Fatalf("Open must not create directories inside a repository")
@@ -183,7 +184,7 @@ func TestFileFormatAndMode(t *testing.T) {
 		t.Fatalf("version = %v", raw["version"])
 	}
 	repo := raw["repos"].(map[string]any)["o/r"].(map[string]any)
-	if repo["claims"].(map[string]any)["abc"] == nil || repo["rejections"].(map[string]any)["root1"] != float64(1) {
+	if repo["claims"].(map[string]any)["abc"] == nil || repo["rejections"].(map[string]any)["root1"].(map[string]any)["count"] != float64(1) {
 		t.Fatalf("unexpected layout: %s", b)
 	}
 	if runtime.GOOS != "windows" {
@@ -238,29 +239,160 @@ func TestPruneOldClaimsAndEmptyRepos(t *testing.T) {
 	_, err := s.AddRejection("o/mixed", "r")
 	must(err)
 
-	// Any write prunes; o/old had no fresh claim at its own write time either.
-	if ok, _ := s.IsClaimed("o/old", "a"); ok {
-		t.Fatal("expired claim still visible")
+	// Check the file itself: reads ignore expired entries, so only the file
+	// proves the write side pruned.
+	st := readFile(t, s)
+	if _, ok := st.Repos["o/old"]; ok {
+		t.Fatal("repo with only an expired claim still on disk")
 	}
-	if ok, _ := s.IsClaimed("o/mixed", "a"); ok {
-		t.Fatal("expired claim in mixed repo still visible")
+	mixed := st.Repos["o/mixed"]
+	if _, ok := mixed.Claims["a"]; ok {
+		t.Fatal("expired claim still on disk")
 	}
-	if ok, _ := s.IsClaimed("o/mixed", "b"); !ok {
+	if _, ok := mixed.Claims["b"]; !ok {
 		t.Fatal("fresh claim lost")
 	}
-	if n, _ := s.Rejections("o/mixed", "r"); n != 1 {
-		t.Fatalf("rejections lost for repo with claims: %d", n)
+	if mixed.Rejections["r"].Count != 1 {
+		t.Fatalf("live rejection lost: %+v", mixed.Rejections)
 	}
 
-	// Time passes: the last claim expires, the repo (and its counts) go on next write.
-	now = now.Add(2 * 24 * time.Hour)
+	// Time passes until the last claim and the rejection have both expired.
+	now = now.Add(31 * 24 * time.Hour)
 	must(s.Claim("o/other", "z", Claim{ClaimedAt: now}))
-	if n, _ := s.Rejections("o/mixed", "r"); n != 0 {
-		t.Fatalf("repo with no claims left must be dropped, rejections = %d", n)
+	st = readFile(t, s)
+	if _, ok := st.Repos["o/mixed"]; ok {
+		t.Fatalf("repo with nothing live left still on disk: %+v", st.Repos["o/mixed"])
 	}
-	b, _ := os.ReadFile(s.Path())
-	if strings.Contains(string(b), "o/mixed") || strings.Contains(string(b), "o/old") {
-		t.Fatalf("stale repos still on disk: %s", b)
+	if _, ok := st.Repos["o/other"]; !ok {
+		t.Fatal("new repo missing")
+	}
+}
+
+func readFile(t *testing.T, s *Store) fileState {
+	t.Helper()
+	b, err := os.ReadFile(s.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st fileState
+	if err := json.Unmarshal(b, &st); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func noCorruptFiles(t *testing.T, s *Store) {
+	t.Helper()
+	m, _ := filepath.Glob(s.Path() + ".corrupt-*")
+	if len(m) != 0 {
+		t.Fatalf("file was moved aside: %v", m)
+	}
+}
+
+func TestZeroClaimedAtIsStamped(t *testing.T) {
+	s := openTemp(t)
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	if err := s.Claim("o/r", "a", Claim{Remote: "origin"}); err != nil {
+		t.Fatal(err)
+	}
+	c, ok, err := s.Lookup("o/r", "a")
+	if err != nil || !ok || !c.ClaimedAt.Equal(now) {
+		t.Fatalf("Lookup = %+v, %v, %v; want ClaimedAt = now", c, ok, err)
+	}
+}
+
+func TestRejectionWithoutClaimPersists(t *testing.T) {
+	s := openTemp(t)
+	if n, err := s.AddRejection("o/r", "root"); err != nil || n != 1 {
+		t.Fatalf("AddRejection = %d, %v", n, err)
+	}
+	s2, err := Open(filepath.Dir(s.Path()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s2.Rejections("o/r", "root"); n != 1 {
+		t.Fatalf("Rejections after reopen = %d, want 1", n)
+	}
+	if n, _ := s2.AddRejection("o/r", "root"); n != 2 {
+		t.Fatalf("second AddRejection = %d, want 2", n)
+	}
+}
+
+func TestRejectionsExpireOnTheirOwn(t *testing.T) {
+	s := openTemp(t)
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	for range 3 {
+		if _, err := s.AddRejection("o/r", "root"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = now.Add(29 * 24 * time.Hour)
+	if n, _ := s.Rejections("o/r", "root"); n != 3 {
+		t.Fatalf("live rejection = %d, want 3 (repo has no claims but must survive)", n)
+	}
+	now = now.Add(2 * 24 * time.Hour)
+	if n, _ := s.Rejections("o/r", "root"); n != 0 {
+		t.Fatalf("expired rejection = %d, want 0 on read", n)
+	}
+	if n, _ := s.AddRejection("o/r", "root"); n != 1 {
+		t.Fatalf("count after expiry = %d, want a fresh 1", n)
+	}
+}
+
+func TestFutureTimestampsExpire(t *testing.T) {
+	s := openTemp(t)
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	future := now.Add(48 * time.Hour)
+	content := `{"version":1,"repos":{"o/r":{"claims":{"a":{"claimed_at":"` + future.Format(time.RFC3339) +
+		`"},"b":{"claimed_at":"` + now.Add(time.Hour).Format(time.RFC3339) + `"}},"rejections":{"r":{"count":9,"updated_at":"` +
+		future.Format(time.RFC3339) + `"}}}}}`
+	if err := os.WriteFile(s.Path(), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.IsClaimed("o/r", "a"); ok {
+		t.Fatal("far-future claim must count as expired")
+	}
+	if ok, _ := s.IsClaimed("o/r", "b"); !ok {
+		t.Fatal("claim within clock-skew slack must stay")
+	}
+	if n, _ := s.Rejections("o/r", "r"); n != 0 {
+		t.Fatalf("far-future rejection = %d, want 0", n)
+	}
+}
+
+func TestOversizedFileIsCorrupt(t *testing.T) {
+	s := openTemp(t)
+	big := `{"version":1,"repos":{},"pad":"` + strings.Repeat("x", maxFileSize) + `"}`
+	if err := os.WriteFile(s.Path(), []byte(big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.IsClaimed("o/r", "a"); err != nil || ok {
+		t.Fatalf("IsClaimed = %v, %v", ok, err)
+	}
+	if m, _ := filepath.Glob(s.Path() + ".corrupt-*"); len(m) != 1 {
+		t.Fatalf("oversized file not moved aside: %v", m)
+	}
+}
+
+func TestReadErrorIsReturnedNotMovedAside(t *testing.T) {
+	s := openTemp(t)
+	// A directory where the file should be: reading fails with a non-not-exist
+	// error on every platform.
+	if err := os.Mkdir(s.Path(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IsClaimed("o/r", "a"); err == nil {
+		t.Fatal("want the read error back")
+	}
+	if err := s.Claim("o/r", "a", Claim{}); err == nil {
+		t.Fatal("want the read error back from a write too")
+	}
+	noCorruptFiles(t, s)
+	if fi, err := os.Stat(s.Path()); err != nil || !fi.IsDir() {
+		t.Fatal("the unreadable entry must be left in place")
 	}
 }
 
@@ -303,18 +435,25 @@ func TestCorruptFileIsMovedAside(t *testing.T) {
 
 func TestHostileValuesAreTolerated(t *testing.T) {
 	s := openTemp(t)
-	// Valid types, hostile content: nulls, negative and huge counts.
-	content := `{"version":1,"repos":{"o/r":{"claims":{"a":null,"b":{"claimed_at":"` +
-		time.Now().UTC().Format(time.RFC3339) + `"}},"rejections":{"r":-5,"q":null}},"x":null,"y":{}}}`
+	// Valid types, hostile content: nulls and a negative count next to a good
+	// claim. The file must be used, not discarded as corrupt.
+	ts := time.Now().UTC().Format(time.RFC3339)
+	content := `{"version":1,"repos":{"o/r":{"claims":{"a":null,"b":{"claimed_at":"` + ts +
+		`"}},"rejections":{"r":{"count":-5,"updated_at":"` + ts + `"},"q":null}},"x":null,"y":{}}}`
 	if err := os.WriteFile(s.Path(), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if ok, err := s.IsClaimed("o/r", "b"); err != nil || !ok {
+		t.Fatalf("valid claim must survive hostile neighbours: %v, %v", ok, err)
+	}
+	noCorruptFiles(t, s)
 	if n, err := s.Rejections("o/r", "r"); err != nil || n != 0 {
 		t.Fatalf("negative count = %d, %v; want 0", n, err)
 	}
 	if n, err := s.AddRejection("o/r", "r"); err != nil || n != 1 {
 		t.Fatalf("AddRejection after negative = %d, %v; want 1", n, err)
 	}
+	noCorruptFiles(t, s)
 }
 
 func TestAddRejectionConcurrent(t *testing.T) {
