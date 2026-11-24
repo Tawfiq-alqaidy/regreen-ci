@@ -681,6 +681,32 @@ func TestWaitForCIRefusesASymlinkAboveTheWorktree(t *testing.T) {
 	}
 }
 
+// The worktree root itself replaced by a symlink after New is refused, and
+// nothing is created where it points.
+func TestWaitForCIRefusesAWorktreeRootReplacedByASymlink(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, defaultConfig)
+	c := tr.FailingCommit("feature")
+	tr.Git("checkout", "-q", "main")
+	e := newTestEnv(t, tr)
+	root := e.svc.o.WorktreeRoot
+	elsewhere := t.TempDir()
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, root); err != nil {
+		t.Skipf("cannot create symlinks here: %v", err)
+	}
+	e.prov.fail(c, []ci.FailedStep{failedStep("lint-1", "lint", "Run golangci-lint run")})
+	res, err := e.svc.WaitForCI(context.Background(), c)
+	if err == nil && res.Fixable {
+		t.Fatalf("result %+v", res)
+	}
+	if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
+		t.Fatal("a worktree was created through the symlinked root")
+	}
+}
+
 // A worktree directory deleted by hand (git still lists it) does not block
 // a new one.
 func TestWaitForCIRecreatesAHandDeletedWorktree(t *testing.T) {

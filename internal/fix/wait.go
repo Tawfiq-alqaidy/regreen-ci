@@ -290,6 +290,11 @@ func (s *Service) prepareWorktree(ctx context.Context, t target, branch, path, c
 		if err := s.o.Repo.PruneWorktrees(ctx); err != nil {
 			return "", fmt.Errorf("prune stale worktrees: %w", err)
 		}
+		// Checked again right before git creates the path: the fetch above
+		// can take long enough for a symlink to be planted meanwhile.
+		if err := s.checkWorktreePath(path); err != nil {
+			return "The worktree path is unsafe (" + err.Error() + "); remove it and call wait_for_ci again.", nil
+		}
 		if _, err := s.o.Repo.AddWorktree(ctx, path, commit); err != nil {
 			return "", fmt.Errorf("create a worktree at %s: %w", path, err)
 		}

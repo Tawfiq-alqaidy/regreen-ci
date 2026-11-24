@@ -296,13 +296,19 @@ func (s *Service) claimWorkdir(t target, c state.Claim) (string, error) {
 var errNotAWorktree = errors.New("is not a worktree regreen created for this repository")
 
 // checkWorktreePath refuses a symlink anywhere below the (resolved)
-// worktree root on the way to path, existing parts only. Without it, a
-// symlink planted at the path could point git at the developer's own
-// checkout or at any other directory.
+// worktree root on the way to path, existing parts only, and a root that
+// no longer resolves to itself (it, or a directory above it, was replaced
+// by a symlink after New). Without it, a symlink planted at the path could
+// point git at the developer's own checkout or at any other directory.
 func (s *Service) checkWorktreePath(path string) error {
 	rel, err := filepath.Rel(s.o.WorktreeRoot, path)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("%s is not below the worktree root", path)
+	}
+	if resolved, err := filepath.EvalSymlinks(s.o.WorktreeRoot); err != nil {
+		return fmt.Errorf("resolve the worktree root: %w", err)
+	} else if resolved != s.o.WorktreeRoot {
+		return fmt.Errorf("the worktree root %s now resolves to %s", s.o.WorktreeRoot, resolved)
 	}
 	cur := s.o.WorktreeRoot
 	for part := range strings.SplitSeq(rel, string(filepath.Separator)) {

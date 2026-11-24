@@ -28,19 +28,22 @@ func shellCommand(ctx context.Context, command string) *exec.Cmd {
 }
 
 // killTree kills the command's process tree with taskkill, since Windows
-// has no process-group signal. taskkill finds the tree by parent process id,
-// so after the shell has exited it can no longer reach the children it left
-// behind; that call is best effort. While the shell still runs, killing it
+// has no process-group signal. While the shell still runs, killing it
 // directly is the fallback when taskkill fails.
+//
+// After the shell has exited it does nothing: its pid may already belong to
+// an unrelated process, and taskkill /T /F would kill that process's whole
+// tree. Children a command leaves running after a normal exit therefore
+// survive on Windows; reaching them needs a job object, which is not done
+// yet.
 func killTree(cmd *exec.Cmd, exited bool) error {
-	ctx, cancel := context.WithTimeout(context.Background(), taskkillTimeout)
-	defer cancel()
-	kill := exec.CommandContext(ctx, systemTool("taskkill.exe"), "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)) //nolint:gosec // G204: fixed tool, numeric pid
-	err := kill.Run()
 	if exited {
 		return nil
 	}
-	if err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), taskkillTimeout)
+	defer cancel()
+	kill := exec.CommandContext(ctx, systemTool("taskkill.exe"), "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)) //nolint:gosec // G204: fixed tool, numeric pid
+	if err := kill.Run(); err != nil {
 		return cmd.Process.Kill()
 	}
 	return nil
