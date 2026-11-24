@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -143,6 +144,25 @@ func (r *Repo) git(ctx context.Context, args ...string) ([]byte, error) {
 // bytes of stdout and whether the output was longer (git is killed as soon
 // as that is known, and a kill caused by the cap is not an error).
 func (r *Repo) gitLimit(ctx context.Context, limit int64, args ...string) (out []byte, over bool, err error) {
+	return r.gitRun(ctx, nil, limit, args...)
+}
+
+// gitInput runs one git command with stdin as its standard input and returns
+// its stdout, under the default cap.
+func (r *Repo) gitInput(ctx context.Context, stdin string, args ...string) ([]byte, error) {
+	out, over, err := r.gitRun(ctx, strings.NewReader(stdin), defaultStdoutCap, args...)
+	if err != nil {
+		return nil, err
+	}
+	if over {
+		return nil, fmt.Errorf("git %s: output is larger than %d bytes", subcommand(args), int64(defaultStdoutCap))
+	}
+	return out, nil
+}
+
+// gitRun is the code that starts git; stdin is nil for every call that has
+// nothing to send, so git never inherits ours.
+func (r *Repo) gitRun(ctx context.Context, stdin io.Reader, limit int64, args ...string) (out []byte, over bool, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -152,7 +172,7 @@ func (r *Repo) gitLimit(ctx context.Context, limit int64, args ...string) (out [
 	// program name is fixed.
 	cmd := exec.CommandContext(ctx, "git", full...) //nolint:gosec // G204: fixed program, arguments validated by callers
 	cmd.Dir = r.dir
-	cmd.Stdin = nil
+	cmd.Stdin = stdin
 	cmd.Env = gitEnv(os.Environ())
 	cmd.WaitDelay = waitDelay
 	stdout := &capBuf{limit: limit, onOver: cancel}
