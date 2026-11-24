@@ -90,6 +90,16 @@ func runHelper(mode string, args []string) int {
 		}
 		time.Sleep(time.Minute)
 		return 0
+	case "spawn-child-and-exit":
+		// The child's stdio is the null device, so the command's pipes close
+		// when this process exits.
+		child := exec.Command(os.Args[0], "write-file-later", args[0]) //nolint:gosec // G204: test helper
+		child.Env = os.Environ()
+		if err := child.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		return 0
 	case "write-file-later":
 		time.Sleep(1500 * time.Millisecond)
 		_ = os.WriteFile(args[0], []byte("too late"), 0o600) //nolint:gosec // G703: test helper writes the marker the test named

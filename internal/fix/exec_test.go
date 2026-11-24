@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +15,7 @@ import (
 
 // runnerService returns a Service with only what runCommand needs.
 func runnerService(timeout time.Duration) *Service {
-	return &Service{o: Options{CommandTimeout: timeout}}
+	return &Service{o: Options{CommandTimeout: timeout}, log: slog.New(slog.DiscardHandler)}
 }
 
 func TestRunCommandSuccess(t *testing.T) {
@@ -198,5 +200,28 @@ func TestRunCommandWritesNothingToOurStdout(t *testing.T) {
 	_ = r.Close()
 	if len(leaked) != 0 {
 		t.Fatalf("commands wrote to the process's own stdout/stderr: %q", leaked)
+	}
+}
+
+// A process the command leaves behind after a normal exit is killed too.
+// Windows cannot do this with taskkill once the shell has exited (it finds
+// the tree by parent pid), so the test runs on Unix only.
+func TestRunCommandKillsWhatANormalExitLeavesBehind(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("taskkill cannot find the children of an exited process")
+	}
+	t.Setenv(helperEnv, "1")
+	marker := filepath.Join(t.TempDir(), "left-behind")
+	res, err := runnerService(time.Minute).runCommand(context.Background(), t.TempDir(),
+		helperCommand("spawn-child-and-exit", marker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ExitCode != 0 || res.TimedOut {
+		t.Fatalf("result %+v", res)
+	}
+	time.Sleep(2 * time.Second)
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("background child survived (stat: %v)", err)
 	}
 }

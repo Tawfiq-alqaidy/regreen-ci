@@ -190,10 +190,7 @@ func (s *Service) setUpWorkdir(ctx context.Context, t target, claim state.Claim,
 
 	// A workdir set up earlier is kept while it still holds commit or a fix
 	// of it, so the agent's work in progress survives a repeated call.
-	reusable := false
-	if _, ok := s.usableWorkdir(ctx, t, claim, commit); ok {
-		reusable = true
-	}
+	reusable := s.usableWorkdir(ctx, t, claim, commit)
 
 	branch := claim.Branch
 	if !reusable {
@@ -215,7 +212,7 @@ func (s *Service) setUpWorkdir(ctx context.Context, t target, claim state.Claim,
 	}
 
 	claim.Branch = branch
-	if s.canFixInPlace(ctx, commit) {
+	if s.canFixInPlace(ctx, t.remote, branch, commit) {
 		claim.Mode, claim.Workdir = modeInPlace, s.o.Repo.Dir()
 		return claim, "", nil
 	}
@@ -260,13 +257,14 @@ func (s *Service) targetBranch(ctx context.Context, t target, commit string) (br
 }
 
 // canFixInPlace reports whether the developer's own checkout can be the
-// workdir: it is on a branch, at commit, and has no changes of its own.
-func (s *Service) canFixInPlace(ctx context.Context, commit string) bool {
+// workdir: it is at commit, on a branch that tracks remote/branch, and has
+// no changes of its own.
+func (s *Service) canFixInPlace(ctx context.Context, remote, branch, commit string) bool {
 	head, err := s.o.Repo.Head(ctx)
 	if err != nil || head != commit {
 		return false
 	}
-	if _, ok, err := s.o.Repo.CurrentBranch(ctx); err != nil || !ok {
+	if !s.checkoutTracks(ctx, remote, branch) {
 		return false
 	}
 	clean, err := s.o.Repo.IsClean(ctx)
@@ -276,13 +274,22 @@ func (s *Service) canFixInPlace(ctx context.Context, commit string) bool {
 // prepareWorktree makes the worktree at path hold commit: it creates it, or
 // moves an existing clean one to commit. An existing one with changes on
 // another commit is left alone and refused, since those changes may be work
-// in progress.
+// in progress. Anything at the path that regreen did not create (a symlink,
+// another repository, a plain directory) is refused and left alone.
 func (s *Service) prepareWorktree(ctx context.Context, t target, branch, path, commit string) (refusal string, _ error) {
+	if err := s.checkWorktreePath(path); err != nil {
+		return "The worktree path is unsafe (" + err.Error() + "); remove it and call wait_for_ci again.", nil
+	}
 	if err := s.o.Repo.EnsureCommit(ctx, t.remote, branch, commit); err != nil {
 		return "", fmt.Errorf("fetch %s: %w", commit, err)
 	}
 	_, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
+		// A worktree directory deleted by hand is still registered and
+		// would make git refuse the path.
+		if err := s.o.Repo.PruneWorktrees(ctx); err != nil {
+			return "", fmt.Errorf("prune stale worktrees: %w", err)
+		}
 		if _, err := s.o.Repo.AddWorktree(ctx, path, commit); err != nil {
 			return "", fmt.Errorf("create a worktree at %s: %w", path, err)
 		}
@@ -291,8 +298,11 @@ func (s *Service) prepareWorktree(ctx context.Context, t target, branch, path, c
 	if err != nil {
 		return "", fmt.Errorf("inspect %s: %w", path, err)
 	}
-	if !isWorktreeRoot(ctx, path) {
-		return "The worktree directory " + path + " exists but is not a git worktree; remove it and call wait_for_ci again.", nil
+	if err := s.checkExistingWorktree(ctx, path); err != nil {
+		if errors.Is(err, errNotAWorktree) {
+			return "The directory " + path + " is not a worktree regreen created for this repository; remove it and call wait_for_ci again.", nil
+		}
+		return "", err
 	}
 	work := s.o.Repo.At(path)
 	head, err := work.Head(ctx)
@@ -323,8 +333,8 @@ func (s *Service) cleanUpWorktree(ctx context.Context, t target, claim state.Cla
 	if claim.Mode != modeWorktree || claim.Workdir == "" {
 		return
 	}
-	dir, err := s.claimWorkdir(t, claim)
-	if err != nil || !isWorktreeRoot(ctx, dir) {
+	dir, err := s.validWorkdir(ctx, t, claim)
+	if err != nil {
 		return
 	}
 	work := s.o.Repo.At(dir)

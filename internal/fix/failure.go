@@ -47,6 +47,10 @@ func (s *Service) GetFailure(ctx context.Context, failureID string) (FailureResu
 	if err != nil {
 		return FailureResult{}, err
 	}
+	if fc.alreadyPushed != "" {
+		return FailureResult{}, fmt.Errorf("the fix for this failure was already pushed as commit %s; call wait_for_ci with commit %s",
+			fc.alreadyPushed, fc.alreadyPushed)
+	}
 	f := fc.failure
 	pol := fc.cfg.Policy
 	remaining := max(0, pol.MaxAttempts-fc.attemptsUsed)
@@ -96,7 +100,12 @@ func failureMessage(r FailureResult) string {
 	}
 	files := "no files (the error lines name none)"
 	if len(r.Files) > 0 {
-		files = "only these files: " + strings.Join(r.Files, ", ")
+		quoted := make([]string, len(r.Files))
+		for i, f := range r.Files {
+			// Tracked names can hold newlines and commas.
+			quoted[i] = strconv.Quote(f)
+		}
+		files = "only these files: " + strings.Join(quoted, ", ")
 	}
 	return fmt.Sprintf("Check %q failed (command %q). Next: call apply_autofix with this failure_id, then edit %s "+
 		"inside the workdir %s, then call submit_fix. Do not commit or push yourself. %d attempt(s) remain.",
@@ -107,7 +116,10 @@ func failureMessage(r FailureResult) string {
 // root, the commit the developer pushed before any regreen fix (A7): the
 // union of failure.Build(...).Files over every failed step, sorted. A later
 // attempt's log cannot widen the edit scope, because only the root counts.
-// The result is cached per root for the life of the process. A root whose CI
+// The result is cached per repository and root for the life of the process;
+// the cache is not keyed by the base config (a regreen.yml change on the base
+// branch can change only Fixable/Check there, not the files), so a restart is
+// what picks up anything else. A root whose CI
 // is not a failure, or any provider error, is an error: the scope is never
 // guessed.
 func (s *Service) rootErrorFiles(ctx context.Context, prov ci.Provider, t target, root string, cfg *config.Repo, known map[string]struct{}) ([]string, error) {

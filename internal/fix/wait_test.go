@@ -66,8 +66,11 @@ func TestWaitForCIRejectsAnInvalidCommit(t *testing.T) {
 		if err == nil {
 			t.Fatalf("%q accepted", in)
 		}
-		if strings.Contains(err.Error(), strings.Repeat("y", maxEchoBytes)) {
-			t.Fatalf("error echoes more than %d bytes: %v", maxEchoBytes, err)
+		// No run of more than maxEchoBytes bytes of the input appears.
+		for i := 0; i+maxEchoBytes+1 <= len(in); i++ {
+			if strings.Contains(err.Error(), in[i:i+maxEchoBytes+1]) {
+				t.Fatalf("error echoes more than %d bytes of %.20q...: %v", maxEchoBytes, in, err)
+			}
 		}
 	}
 	if e.providerCalls != 0 {
@@ -125,7 +128,11 @@ func TestWaitForCIFailureUsesAWorktreeWhenTheCheckoutIsDirty(t *testing.T) {
 	if !res.Fixable || res.Workdir != wantDir {
 		t.Fatalf("result %+v, want workdir %s", res, wantDir)
 	}
-	if !strings.HasPrefix(wantDir, filepath.Join(e.stateDir, "worktrees")+string(filepath.Separator)) {
+	root, err := filepath.EvalSymlinks(filepath.Join(e.stateDir, "worktrees"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(wantDir, root+string(filepath.Separator)) {
 		t.Fatalf("worktree %s is not under the worktree root", wantDir)
 	}
 	if h := runGit(t, wantDir, "rev-parse", "HEAD"); h != c {
@@ -171,7 +178,7 @@ func TestWaitForCIReusesTheWorkdir(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Work in progress: an autofix commit and an uncommitted edit.
-	fix := fixCommit(t, first.Workdir, "lint-1")
+	fix := fixCommit(t, first.Workdir, "autofix-of-lint-1")
 	if err := os.WriteFile(filepath.Join(first.Workdir, "src", "a.go"), []byte("package src // wip\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -586,5 +593,118 @@ func TestWaitForCILogsQuoteStepNames(t *testing.T) {
 	}
 	if !strings.Contains(logs, `evil\\njob`) {
 		t.Fatalf("job not logged quoted:\n%s", logs)
+	}
+}
+
+// plantAtWorktreePath makes the worktree path for feature exist before
+// regreen creates it, with what plant puts there.
+func plantAtWorktreePath(t *testing.T, e *testEnv, plant func(path string)) string {
+	t.Helper()
+	path := e.svc.worktreePath(testRepoKey, "feature")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plant(path)
+	return path
+}
+
+func TestWaitForCIRefusesWhatIsPlantedAtTheWorktreePath(t *testing.T) {
+	t.Parallel()
+	cases := map[string]func(t *testing.T, tr *testRepo, path string){
+		"symlink to the developer's checkout": func(t *testing.T, tr *testRepo, path string) {
+			if err := os.Symlink(tr.Dir, path); err != nil {
+				t.Skipf("cannot create symlinks here: %v", err)
+			}
+		},
+		"foreign repository": func(t *testing.T, _ *testRepo, path string) {
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, path, "init", "-q")
+			runGit(t, path, "commit", "-q", "--allow-empty", "-m", "foreign")
+		},
+		"plain directory": func(t *testing.T, _ *testRepo, path string) {
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(path, "x"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, plant := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tr := newTestRepo(t, defaultConfig)
+			c := tr.FailingCommit("feature")
+			tr.Git("checkout", "-q", "main") // clean, at another commit: worktree mode
+			mainHead := tr.Git("rev-parse", "HEAD")
+			e := newTestEnv(t, tr)
+			path := plantAtWorktreePath(t, e, func(p string) { plant(t, tr, p) })
+			e.prov.fail(c, []ci.FailedStep{failedStep("lint-1", "lint", "Run golangci-lint run")})
+
+			res, err := e.svc.WaitForCI(context.Background(), c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Fixable || res.Workdir != "" || !strings.Contains(res.Message, path) {
+				t.Fatalf("result %+v", res)
+			}
+			if h, b := tr.Git("rev-parse", "HEAD"), tr.Git("rev-parse", "--abbrev-ref", "HEAD"); h != mainHead || b != "main" {
+				t.Fatalf("developer's checkout moved to %s (%s)", h, b)
+			}
+		})
+	}
+}
+
+func TestWaitForCIRefusesASymlinkAboveTheWorktree(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, defaultConfig)
+	c := tr.FailingCommit("feature")
+	tr.Git("checkout", "-q", "main")
+	e := newTestEnv(t, tr)
+	path := e.svc.worktreePath(testRepoKey, "feature")
+	elsewhere := t.TempDir()
+	if err := os.MkdirAll(filepath.Dir(filepath.Dir(path)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Dir(path)); err != nil {
+		t.Skipf("cannot create symlinks here: %v", err)
+	}
+	e.prov.fail(c, []ci.FailedStep{failedStep("lint-1", "lint", "Run golangci-lint run")})
+	res, err := e.svc.WaitForCI(context.Background(), c)
+	if err == nil && res.Fixable {
+		t.Fatalf("result %+v", res)
+	}
+	if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
+		t.Fatal("a worktree was created through the symlink")
+	}
+}
+
+// A worktree directory deleted by hand (git still lists it) does not block
+// a new one.
+func TestWaitForCIRecreatesAHandDeletedWorktree(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, defaultConfig)
+	c := tr.FailingCommit("feature")
+	tr.Write("README.md", "dirty\n")
+	e := newTestEnv(t, tr)
+	e.prov.fail(c, []ci.FailedStep{failedStep("lint-1", "lint", "Run golangci-lint run")})
+	first, err := e.svc.WaitForCI(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(first.Workdir); err != nil {
+		t.Fatal(err)
+	}
+	second, err := e.svc.WaitForCI(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !second.Fixable || second.Workdir != first.Workdir {
+		t.Fatalf("result %+v", second)
+	}
+	if h := runGit(t, second.Workdir, "rev-parse", "HEAD"); h != c {
+		t.Fatalf("HEAD %s", h)
 	}
 }

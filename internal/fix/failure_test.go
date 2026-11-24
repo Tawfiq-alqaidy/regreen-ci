@@ -360,20 +360,31 @@ func TestGetFailureRootErrorsFailClosed(t *testing.T) {
 // refused.
 func TestGetFailureRefusesATamperedClaim(t *testing.T) {
 	t.Parallel()
-	cases := map[string]func(c state.Claim, other string) state.Claim{
-		"workdir elsewhere": func(c state.Claim, other string) state.Claim {
+	type tamperFunc func(t *testing.T, tr *testRepo, c state.Claim, other string) state.Claim
+	cases := map[string]tamperFunc{
+		"workdir elsewhere": func(_ *testing.T, _ *testRepo, c state.Claim, other string) state.Claim {
 			c.Workdir = other
 			return c
 		},
-		"default branch": func(c state.Claim, _ string) state.Claim {
+		"default branch": func(_ *testing.T, _ *testRepo, c state.Claim, _ string) state.Claim {
 			c.Branch = "main"
 			return c
 		},
-		"unknown mode": func(c state.Claim, _ string) state.Claim {
+		"another branch": func(_ *testing.T, _ *testRepo, c state.Claim, _ string) state.Claim {
+			c.Branch = "other"
+			return c
+		},
+		// The tip check passes here; the in_place upstream check must not.
+		"another branch at the same commit": func(_ *testing.T, tr *testRepo, c state.Claim, _ string) state.Claim {
+			tr.Git("push", "-q", "origin", "feature:other")
+			c.Branch = "other"
+			return c
+		},
+		"unknown mode": func(_ *testing.T, _ *testRepo, c state.Claim, _ string) state.Claim {
 			c.Mode = "anywhere"
 			return c
 		},
-		"other remote": func(c state.Claim, _ string) state.Claim {
+		"other remote": func(_ *testing.T, _ *testRepo, c state.Claim, _ string) state.Claim {
 			c.Remote = "evil"
 			return c
 		},
@@ -385,13 +396,96 @@ func TestGetFailureRefusesATamperedClaim(t *testing.T) {
 			e, c, _ := failedEnv(t, tr)
 			other := t.TempDir()
 			runGit(t, other, "init", "-q")
-			if err := e.store.Claim(testRepoKey, c, tamper(e.claim(c), other)); err != nil {
+			if err := e.store.Claim(testRepoKey, c, tamper(t, tr, e.claim(c), other)); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := e.svc.GetFailure(context.Background(), "lint-1"); err == nil {
 				t.Fatal("tampered claim accepted")
 			}
 		})
+	}
+}
+
+// A worktree replaced by a symlink to the developer's checkout (which is at
+// the same commit) is refused.
+func TestGetFailureRefusesASymlinkedWorkdir(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, defaultConfig)
+	c := tr.FailingCommit("feature")
+	tr.Write("README.md", "dirty\n")
+	e := newTestEnv(t, tr)
+	e.prov.fail(c, []ci.FailedStep{failedStep("lint-1", "lint", "Run golangci-lint run")}, lintLog)
+	wait, err := e.svc.WaitForCI(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(wait.Workdir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(tr.Dir, wait.Workdir); err != nil {
+		t.Skipf("cannot create symlinks here: %v", err)
+	}
+	if _, err := e.svc.GetFailure(context.Background(), "lint-1"); err == nil {
+		t.Fatal("a symlinked workdir was accepted")
+	}
+}
+
+// After a fix of c is pushed, failure IDs of c are stale: they would count
+// attempts from c and miss the pushed fix.
+func TestGetFailureRefusesAStaleFailureAfterAPushedFix(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, defaultConfig)
+	e, _, wait := failedEnv(t, tr)
+	f1 := fixCommit(t, wait.Workdir, "lint-1")
+	tr.Git("push", "-q", "origin", "feature")
+
+	_, err := e.svc.GetFailure(context.Background(), "test-2")
+	if err == nil || !strings.Contains(err.Error(), "no longer the tip") {
+		t.Fatalf("stale failure: err = %v", err)
+	}
+	// The failure the pushed fix was for: resolve marks it already pushed
+	// (SubmitFix's retry), GetFailure points at wait_for_ci.
+	fc, err := e.svc.resolve(context.Background(), "lint-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fc.alreadyPushed != f1 {
+		t.Fatalf("alreadyPushed %q, want %s", fc.alreadyPushed, f1)
+	}
+	_, err = e.svc.GetFailure(context.Background(), "lint-1")
+	if err == nil || !strings.Contains(err.Error(), "already pushed") || !strings.Contains(err.Error(), f1) {
+		t.Fatalf("pushed failure: err = %v", err)
+	}
+}
+
+// An autofix commit not yet pushed leaves the remote tip at the failing
+// commit, so the failure still resolves normally.
+func TestGetFailureWithAnUnpushedFixCommit(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, defaultConfig)
+	e, _, wait := failedEnv(t, tr)
+	runGit(t, wait.Workdir, "commit", "-q", "--allow-empty", "-m", "regreen: autofix lint\n\nRegreen-Fix: lint-1\nRegreen-Autofix: lint")
+	fc, err := e.svc.resolve(context.Background(), "lint-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fc.alreadyPushed != "" {
+		t.Fatalf("alreadyPushed %q", fc.alreadyPushed)
+	}
+	if _, err := e.svc.GetFailure(context.Background(), "test-2"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFailureMessageQuotesFileNames(t *testing.T) {
+	t.Parallel()
+	msg := failureMessage(FailureResult{
+		Fixable: true, Check: "lint", Command: "make lint", Workdir: "/w",
+		Files: []string{"a.go", "evil\nname, b.go"},
+		Rules: Rules{AttemptsRemaining: 1},
+	})
+	if strings.Contains(msg, "evil\n") || !strings.Contains(msg, `"evil\nname, b.go"`) || !strings.Contains(msg, `"a.go"`) {
+		t.Fatalf("message %q", msg)
 	}
 }
 

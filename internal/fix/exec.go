@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/failure"
@@ -35,8 +38,9 @@ type commandResult struct {
 // both streams goes into one buffer that keeps the last maxCommandOutput
 // bytes, so nothing reaches this process's own stdout (the MCP channel).
 // The command and everything it started are killed when CommandTimeout
-// passes or ctx ends; a timeout is reported in the result, the end of ctx
-// as an error.
+// passes or ctx ends (a timeout is reported in the result, the end of ctx
+// as an error), and what it leaves running after a normal exit is killed
+// as well.
 func (s *Service) runCommand(ctx context.Context, dir, command string) (commandResult, error) {
 	if err := ctx.Err(); err != nil {
 		return commandResult{}, err
@@ -45,6 +49,14 @@ func (s *Service) runCommand(ctx context.Context, dir, command string) (commandR
 	defer cancel()
 
 	cmd := shellCommand(cctx, command)
+	// killed records whether the timeout or the end of ctx killed the
+	// command, so that a command that exits just before the deadline is not
+	// reported as timed out.
+	var killed atomic.Bool
+	cmd.Cancel = func() error {
+		killed.Store(true)
+		return killTree(cmd, false)
+	}
 	cmd.Dir = dir
 	cmd.Env = commandEnv(os.Environ())
 	cmd.WaitDelay = commandWaitDelay
@@ -57,12 +69,17 @@ func (s *Service) runCommand(ctx context.Context, dir, command string) (commandR
 		return commandResult{}, fmt.Errorf("start command: %w", err)
 	}
 	waitErr := cmd.Wait()
+	// Whatever the command started and left running is killed too; it
+	// would otherwise keep running, unsupervised, after regreen moved on.
+	if err := killTree(cmd, true); err != nil {
+		s.log.WarnContext(ctx, "could not kill what the command left running", slog.String("error", strconv.Quote(err.Error())))
+	}
 	if err := ctx.Err(); err != nil {
 		return commandResult{}, fmt.Errorf("command interrupted: %w", err)
 	}
 	res := commandResult{
 		ExitCode: cmd.ProcessState.ExitCode(),
-		TimedOut: errors.Is(cctx.Err(), context.DeadlineExceeded),
+		TimedOut: killed.Load(),
 	}
 	var exitErr *exec.ExitError
 	if waitErr != nil && !res.TimedOut && !errors.As(waitErr, &exitErr) && !errors.Is(waitErr, exec.ErrWaitDelay) {

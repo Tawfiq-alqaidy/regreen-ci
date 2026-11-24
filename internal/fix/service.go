@@ -12,9 +12,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -82,7 +85,9 @@ type Service struct {
 	rootFiles map[string][]string
 }
 
-// New checks o, fills in defaults and returns a Service. It does no I/O.
+// New checks o, fills in defaults and returns a Service. It creates the
+// worktree root (mode 0700) and keeps its path with symlinks resolved, so
+// that any symlink found below it later can only have been planted.
 func New(o Options) (*Service, error) {
 	switch {
 	case o.Repo == nil:
@@ -96,6 +101,12 @@ func New(o Options) (*Service, error) {
 	}
 	root, err := filepath.Abs(o.WorktreeRoot)
 	if err != nil {
+		return nil, fmt.Errorf("fix: worktree root: %w", err)
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return nil, fmt.Errorf("fix: create the worktree root: %w", err)
+	}
+	if root, err = filepath.EvalSymlinks(root); err != nil {
 		return nil, fmt.Errorf("fix: worktree root: %w", err)
 	}
 	o.WorktreeRoot = root
@@ -141,8 +152,10 @@ func (s *Service) progress(ctx context.Context, message string) {
 }
 
 // provider returns the CI provider, creating it on first use. Only a
-// success is cached, so a developer who logs in after a failed token lookup
-// does not have to restart the server.
+// successful lookup is cached (approved deviation from "called once"): after
+// a failed token lookup the next call tries again, so a developer who logs
+// in does not have to restart the server, and once a lookup succeeds the
+// factory is never called again.
 func (s *Service) provider(ctx context.Context) (ci.Provider, error) {
 	if s.prov != nil {
 		return s.prov, nil
@@ -278,6 +291,66 @@ func (s *Service) claimWorkdir(t target, c state.Claim) (string, error) {
 	return want, nil
 }
 
+// errNotAWorktree means a worktree path holds something regreen did not
+// put there.
+var errNotAWorktree = errors.New("is not a worktree regreen created for this repository")
+
+// checkWorktreePath refuses a symlink anywhere below the (resolved)
+// worktree root on the way to path, existing parts only. Without it, a
+// symlink planted at the path could point git at the developer's own
+// checkout or at any other directory.
+func (s *Service) checkWorktreePath(path string) error {
+	rel, err := filepath.Rel(s.o.WorktreeRoot, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%s is not below the worktree root", path)
+	}
+	cur := s.o.WorktreeRoot
+	for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, part)
+		st, err := os.Lstat(cur)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("inspect %s: %w", cur, err)
+		}
+		if st.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%s is a symbolic link", cur)
+		}
+	}
+	return nil
+}
+
+// checkExistingWorktree checks that path, which exists, is a linked
+// worktree registered to the developer's repository, reached without
+// symlinks. A foreign repository or a plain directory there is refused.
+func (s *Service) checkExistingWorktree(ctx context.Context, path string) error {
+	if err := s.checkWorktreePath(path); err != nil {
+		return err
+	}
+	if !isWorktreeRoot(ctx, path) {
+		return fmt.Errorf("%s %w", path, errNotAWorktree)
+	}
+	trees, err := s.o.Repo.Worktrees(ctx)
+	if err != nil {
+		return fmt.Errorf("list the worktrees: %w", err)
+	}
+	pathInfo, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("inspect %s: %w", path, err)
+	}
+	// The first entry is the main working tree, never a regreen worktree.
+	for _, w := range trees[1:] {
+		if w == path {
+			return nil
+		}
+		if wi, err := os.Stat(w); err == nil && os.SameFile(wi, pathInfo) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s %w", path, errNotAWorktree)
+}
+
 // isWorktreeRoot reports whether dir is the top of a git working tree, so
 // that git run there does not silently find an enclosing repository.
 func isWorktreeRoot(ctx context.Context, dir string) bool {
@@ -290,27 +363,73 @@ func isWorktreeRoot(ctx context.Context, dir string) bool {
 	return errA == nil && errB == nil && a == b
 }
 
-// usableWorkdir reports whether a claim's workdir can be used again for
-// commit: it is where regreen puts workdirs, it exists as a working tree, and
-// its HEAD is commit or a fix of it. It returns the Repo for it.
-func (s *Service) usableWorkdir(ctx context.Context, t target, c state.Claim, commit string) (*vcs.Repo, bool) {
-	if c.Workdir == "" {
-		return nil, false
-	}
+// validWorkdir checks everything about a claim's workdir that does not
+// depend on the commit: it is where regreen puts workdirs; a worktree is a
+// registered worktree of this repository reached without symlinks; the main
+// checkout is on a branch whose upstream is the claim's remote and branch,
+// so that a fix made there belongs to that branch.
+func (s *Service) validWorkdir(ctx context.Context, t target, c state.Claim) (string, error) {
 	dir, err := s.claimWorkdir(t, c)
 	if err != nil {
-		return nil, false
+		return "", err
 	}
-	if st, err := os.Stat(dir); err != nil || !st.IsDir() || !isWorktreeRoot(ctx, dir) {
-		return nil, false
+	if c.Mode == modeWorktree {
+		if err := s.checkExistingWorktree(ctx, dir); err != nil {
+			return "", err
+		}
+		return dir, nil
+	}
+	if !isWorktreeRoot(ctx, dir) {
+		return "", fmt.Errorf("%s is not a git working tree", dir)
+	}
+	if !s.checkoutTracks(ctx, c.Remote, c.Branch) {
+		return "", fmt.Errorf("the checkout %s is no longer on a branch that tracks %s/%s", dir, c.Remote, c.Branch)
+	}
+	return dir, nil
+}
+
+// checkoutTracks reports whether the developer's checkout is on a branch
+// whose upstream is remote/branch.
+func (s *Service) checkoutTracks(ctx context.Context, remote, branch string) bool {
+	cur, ok, err := s.o.Repo.CurrentBranch(ctx)
+	if err != nil || !ok {
+		return false
+	}
+	upRemote, upBranch, ok, err := s.o.Repo.Upstream(ctx, cur)
+	return err == nil && ok && upRemote == remote && upBranch == branch
+}
+
+// branchAt reports whether the remote-tracking branch remote/branch points
+// at commit.
+func (s *Service) branchAt(ctx context.Context, remote, branch, commit string) (bool, error) {
+	branches, err := s.o.Repo.RemoteBranchesAt(ctx, remote, commit)
+	if err != nil {
+		return false, fmt.Errorf("list the branches at %s: %w", commit, err)
+	}
+	return slices.Contains(branches, branch), nil
+}
+
+// usableWorkdir reports whether a claim's workdir can be used again for
+// commit: it passes validWorkdir, commit is still the tip of the claim's
+// branch, and the workdir's HEAD is commit or a fix of it.
+func (s *Service) usableWorkdir(ctx context.Context, t target, c state.Claim, commit string) bool {
+	if c.Workdir == "" || c.Remote != t.remote {
+		return false
+	}
+	dir, err := s.validWorkdir(ctx, t, c)
+	if err != nil {
+		return false
+	}
+	if at, err := s.branchAt(ctx, c.Remote, c.Branch, commit); err != nil || !at {
+		return false
 	}
 	work := s.o.Repo.At(dir)
 	head, err := work.Head(ctx)
 	if err != nil {
-		return nil, false
+		return false
 	}
 	ok, err := descendsThroughFixes(ctx, work, commit, head)
-	return work, err == nil && ok
+	return err == nil && ok
 }
 
 // fixContext is everything the fix tools know about one failure.
@@ -326,6 +445,9 @@ type fixContext struct {
 	failure      failure.Failure
 	errorFiles   []string // the files the fix may edit (A7)
 	attemptsUsed int
+	// alreadyPushed is the commit that already holds the pushed fix for
+	// this failure (a retry after a lost submit_fix reply); "" otherwise.
+	alreadyPushed string
 }
 
 // resolve turns a failure ID from the agent into the context of the failure
@@ -375,12 +497,9 @@ func (s *Service) resolve(ctx context.Context, failureID string) (*fixContext, e
 	if claim.Remote != t.remote {
 		return nil, fmt.Errorf("commit %s was claimed for remote %q, but the current remote is %q; call wait_for_ci again", commit, claim.Remote, t.remote)
 	}
-	dir, err := s.claimWorkdir(t, claim)
+	dir, err := s.validWorkdir(ctx, t, claim)
 	if err != nil {
-		return nil, fmt.Errorf("commit %s: %w; call wait_for_ci again", commit, err)
-	}
-	if !isWorktreeRoot(ctx, dir) {
-		return nil, fmt.Errorf("the workdir %s is gone; call wait_for_ci with commit %s again", dir, commit)
+		return nil, fmt.Errorf("commit %s: %w; call wait_for_ci with commit %s again", commit, err, commit)
 	}
 	work := s.o.Repo.At(dir)
 	head, err := work.Head(ctx)
@@ -391,6 +510,10 @@ func (s *Service) resolve(ctx context.Context, failureID string) (*fixContext, e
 		return nil, fmt.Errorf("check the workdir history: %w", err)
 	} else if !ok {
 		return nil, fmt.Errorf("the workdir %s is at %s, which is neither commit %s nor a regreen fix of it; call wait_for_ci again", dir, head, commit)
+	}
+	alreadyPushed, err := s.checkTip(ctx, work, claim, failureID, commit, head)
+	if err != nil {
+		return nil, err
 	}
 
 	chain, err := work.Chain(ctx, commit)
@@ -421,16 +544,52 @@ func (s *Service) resolve(ctx context.Context, failureID string) (*fixContext, e
 		return nil, fmt.Errorf("read the rejection count: %w", err)
 	}
 	return &fixContext{
-		repoKey:      t.key,
-		ciRepo:       t.ciRepo,
-		commit:       commit,
-		claim:        claim,
-		work:         work,
-		chain:        chain,
-		cfg:          cfg,
-		stepLog:      sl,
-		failure:      f,
-		errorFiles:   errorFiles,
-		attemptsUsed: chain.Attempts + rejections,
+		repoKey:       t.key,
+		ciRepo:        t.ciRepo,
+		commit:        commit,
+		claim:         claim,
+		work:          work,
+		chain:         chain,
+		cfg:           cfg,
+		stepLog:       sl,
+		failure:       f,
+		errorFiles:    errorFiles,
+		attemptsUsed:  chain.Attempts + rejections,
+		alreadyPushed: alreadyPushed,
 	}, nil
+}
+
+// checkTip makes sure a failure of commit is still the one to fix: commit
+// must be the tip of the claim's branch on the remote. An unpushed fix
+// commit in the workdir leaves the tip at commit and passes. Once a fix has
+// been pushed, failures of commit are stale: fixing them again would count
+// attempts from commit and miss the pushed fix. The one exception is the
+// failure the pushed fix was for, when the workdir HEAD is that pushed
+// attempt: its commit is returned, so that a submit_fix retried after a lost
+// reply can report it instead of fixing again.
+func (s *Service) checkTip(ctx context.Context, work *vcs.Repo, claim state.Claim, failureID, commit, head string) (alreadyPushed string, _ error) {
+	at, err := s.branchAt(ctx, claim.Remote, claim.Branch, commit)
+	if err != nil {
+		return "", err
+	}
+	if at {
+		return "", nil
+	}
+	if head != commit {
+		atHead, err := s.branchAt(ctx, claim.Remote, claim.Branch, head)
+		if err != nil {
+			return "", err
+		}
+		if atHead {
+			log, err := work.Log(ctx, head, 1)
+			if err != nil {
+				return "", fmt.Errorf("read the workdir HEAD: %w", err)
+			}
+			if len(log) == 1 && log[0].Attempt && log[0].HasFix && log[0].Fix == failureID {
+				return head, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("this failure belongs to commit %s, which is no longer the tip of branch %s/%s; call wait_for_ci again",
+		commit, claim.Remote, claim.Branch)
 }
