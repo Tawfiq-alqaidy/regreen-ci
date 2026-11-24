@@ -112,3 +112,36 @@ func (r *Repo) RemoveWorktree(ctx context.Context, path string) error {
 	_, err = r.git(ctx, "worktree", "prune")
 	return err
 }
+
+// Worktrees returns the absolute paths of the repository's working trees as
+// git records them: the main working tree first, then every linked worktree,
+// whether or not its directory still exists.
+func (r *Repo) Worktrees(ctx context.Context) ([]string, error) {
+	out, err := r.git(ctx, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for field := range strings.SplitSeq(string(out), "\x00") {
+		p, ok := strings.CutPrefix(field, "worktree ")
+		if !ok {
+			continue
+		}
+		p = filepath.Clean(filepath.FromSlash(p))
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("git worktree list: path %q is not absolute", p)
+		}
+		paths = append(paths, p)
+	}
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("git worktree list: no working tree listed")
+	}
+	return paths, nil
+}
+
+// PruneWorktrees drops git's records of linked worktrees whose directories
+// are gone, so that a new worktree can be added at such a path.
+func (r *Repo) PruneWorktrees(ctx context.Context) error {
+	_, err := r.git(ctx, "worktree", "prune")
+	return err
+}

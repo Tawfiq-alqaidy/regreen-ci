@@ -179,3 +179,55 @@ func TestRemoveWorktreeNotForced(t *testing.T) {
 		t.Fatal("dirty file lost")
 	}
 }
+
+func TestWorktreesListsLinkedWorktrees(t *testing.T) {
+	tr := newTestRepo(t)
+	r := tr.open()
+	ctx := context.Background()
+	base := mustHead(t, r)
+	p := filepath.Join(t.TempDir(), "with space", "wt")
+	if _, err := r.AddWorktree(ctx, p, base); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.Worktrees(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("worktrees %q, want the main tree and one linked tree", got)
+	}
+	if !samePath(t, got[0], tr.Dir) || !samePath(t, got[1], p) {
+		t.Fatalf("worktrees %q", got)
+	}
+	for _, w := range got {
+		if !filepath.IsAbs(w) {
+			t.Fatalf("%q is not absolute", w)
+		}
+	}
+}
+
+func TestPruneWorktreesForgetsADeletedWorktree(t *testing.T) {
+	tr := newTestRepo(t)
+	r := tr.open()
+	ctx := context.Background()
+	base := mustHead(t, r)
+	p := filepath.Join(t.TempDir(), "wt")
+	if _, err := r.AddWorktree(ctx, p, base); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.AddWorktree(ctx, p, base); err == nil {
+		t.Fatal("setup: git accepted a missing but registered worktree path")
+	}
+	if err := r.PruneWorktrees(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.Worktrees(ctx); err != nil || len(got) != 1 {
+		t.Fatalf("worktrees after prune %q, err %v", got, err)
+	}
+	if _, err := r.AddWorktree(ctx, p, base); err != nil {
+		t.Fatalf("AddWorktree after prune: %v", err)
+	}
+}
