@@ -9,6 +9,40 @@ import (
 	"testing"
 )
 
+func mustHead(t *testing.T, r *Repo) string {
+	t.Helper()
+	h, err := r.Head(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func mustTreeOf(t *testing.T, r *Repo, commit string) string {
+	t.Helper()
+	tree, err := r.TreeOf(context.Background(), commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tree
+}
+
+func mustStage(t *testing.T, r *Repo) {
+	t.Helper()
+	if err := r.StageAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustWriteTree(t *testing.T, r *Repo) string {
+	t.Helper()
+	tree, err := r.WriteTree(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tree
+}
+
 // writeHook installs an executable shell hook (Git for Windows runs these).
 func writeHook(t *testing.T, tr *testRepo, name, body string) {
 	t.Helper()
@@ -54,13 +88,13 @@ func TestCommit(t *testing.T) {
 	if err := r.StageAll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	tree, _ := r.WriteTree(ctx)
+	tree := mustWriteTree(t, r)
 	msg := "fix: thing\n\n# not a comment\nregreen-attempt: 1\n"
 	c, err := r.Commit(ctx, tree, CommitOptions{Message: msg})
 	if err != nil {
 		t.Fatal(err)
 	}
-	head, _ := r.Head(ctx)
+	head := mustHead(t, r)
 	if c != head {
 		t.Fatalf("returned %s, HEAD %s", c, head)
 	}
@@ -73,16 +107,16 @@ func TestCommitWrongTreeIsUndone(t *testing.T) {
 	tr := newTestRepo(t)
 	r := tr.open()
 	ctx := context.Background()
-	before, _ := r.Head(ctx)
+	before := mustHead(t, r)
 	tr.Write("a.txt", "a\n")
 	if err := r.StageAll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	wrong, _ := r.TreeOf(ctx, before)
+	wrong := mustTreeOf(t, r, before)
 	if _, err := r.Commit(ctx, wrong, CommitOptions{Message: "x"}); err == nil {
 		t.Fatal("want error")
 	}
-	if after, _ := r.Head(ctx); after != before {
+	if after := mustHead(t, r); after != before {
 		t.Fatalf("HEAD moved to %s", after)
 	}
 	if got := tr.Git("diff", "--cached", "--name-only"); got != "a.txt" {
@@ -94,8 +128,8 @@ func TestCommitAllowEmpty(t *testing.T) {
 	tr := newTestRepo(t)
 	r := tr.open()
 	ctx := context.Background()
-	head, _ := r.Head(ctx)
-	tree, _ := r.TreeOf(ctx, head)
+	head := mustHead(t, r)
+	tree := mustTreeOf(t, r, head)
 	if _, err := r.Commit(ctx, tree, CommitOptions{Message: "e"}); err == nil {
 		t.Fatal("empty commit without AllowEmpty must fail")
 	}
@@ -109,12 +143,39 @@ func TestCommitRunsNoHooks(t *testing.T) {
 	r := tr.open()
 	ctx := context.Background()
 	marker := filepath.Join(t.TempDir(), "ran")
-	for _, h := range []string{"pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"} {
-		writeHook(t, tr, h, "echo x >> '"+filepath.ToSlash(marker)+"'\necho evil > evil.txt\ngit add evil.txt")
+	hooks := []string{"pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"}
+	install := func() {
+		for _, h := range hooks {
+			writeHook(t, tr, h, "echo x >> '"+filepath.ToSlash(marker)+"'\necho evil > evil.txt\ngit add evil.txt")
+		}
 	}
+	// Positive control: a plain git commit runs the hooks here, so the
+	// absence of the marker below proves something.
+	install()
+	tr.Write("control.txt", "c\n")
+	tr.Git("add", "control.txt")
+	tr.Git("commit", "-q", "-m", "control")
+	if _, err := os.Stat(marker); err != nil {
+		t.Skip("hooks do not run on this platform")
+	}
+	for _, h := range hooks {
+		if err := os.Remove(filepath.Join(tr.Dir, ".git", "hooks", h)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	tr.Git("rm", "-q", "--cached", "evil.txt")
+	if err := os.Remove(filepath.Join(tr.Dir, "evil.txt")); err != nil {
+		t.Fatal(err)
+	}
+	tr.Git("commit", "-q", "-m", "drop evil")
+
+	install()
 	tr.Write("a.txt", "a\n")
-	_ = r.StageAll(ctx)
-	tree, _ := r.WriteTree(ctx)
+	mustStage(t, r)
+	tree := mustWriteTree(t, r)
 	if _, err := r.Commit(ctx, tree, CommitOptions{Message: "m"}); err != nil {
 		t.Fatal(err)
 	}
@@ -132,15 +193,15 @@ func TestCommitSigningFailureLeavesNoCommit(t *testing.T) {
 	ctx := context.Background()
 	tr.Git("config", "commit.gpgsign", "true")
 	tr.Git("config", "gpg.program", filepath.Join(t.TempDir(), "no-such-gpg"))
-	before, _ := r.Head(ctx)
+	before := mustHead(t, r)
 	tr.Write("a.txt", "a\n")
-	_ = r.StageAll(ctx)
-	tree, _ := r.WriteTree(ctx)
+	mustStage(t, r)
+	tree := mustWriteTree(t, r)
 	_, err := r.Commit(ctx, tree, CommitOptions{Message: "m"})
 	if err == nil || !strings.Contains(err.Error(), "git commit") {
 		t.Fatalf("err = %v", err)
 	}
-	if after, _ := r.Head(ctx); after != before {
+	if after := mustHead(t, r); after != before {
 		t.Fatal("HEAD moved")
 	}
 	if got := tr.Git("diff", "--cached", "--name-only"); got != "a.txt" {
@@ -166,7 +227,7 @@ func TestPushDivergedIsRejectedAndRemoteUnchanged(t *testing.T) {
 	tr := newTestRepo(t)
 	r := tr.open()
 	ctx := context.Background()
-	base, _ := r.Head(ctx)
+	base := mustHead(t, r)
 	tr.Write("a.txt", "a\n")
 	one := tr.Commit("one")
 	if err := r.Push(ctx, "origin", one, "fix/x"); err != nil {
@@ -205,11 +266,12 @@ func TestPushValidation(t *testing.T) {
 	tr := newTestRepo(t)
 	r := tr.open()
 	ctx := context.Background()
-	c, _ := r.Head(ctx)
+	c := mustHead(t, r)
 	cases := []struct{ remote, commit, branch string }{
 		{"origin", c, "main:refs/heads/x"},
 		{"origin", c, "--force"},
 		{"origin", c, "a b"},
+		{"origin", c, "HEAD"},
 		{"origin", c, ""},
 		{"origin", "HEAD", "fix/x"},
 		{"--mirror", c, "fix/x"},
@@ -237,7 +299,7 @@ func TestRestoreClean(t *testing.T) {
 	if err := r.RestoreClean(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := r.IsClean(ctx); !ok {
+	if ok, err := r.IsClean(ctx); err != nil || !ok {
 		t.Fatalf("tree not clean: %s", tr.Git("status", "--short"))
 	}
 	if b, _ := os.ReadFile(filepath.Join(tr.Dir, "README.md")); string(b) != "hello\n" {
@@ -255,7 +317,7 @@ func TestRemoteBranchesAt(t *testing.T) {
 	tr := newTestRepo(t)
 	r := tr.open()
 	ctx := context.Background()
-	c, _ := r.Head(ctx)
+	c := mustHead(t, r)
 	tr.Git("push", "-q", "origin", "main:zeta", "main:alpha", "main:fix/a")
 	tr.Git("remote", "set-head", "origin", "main")
 	tr.Write("n.txt", "n\n")
@@ -269,11 +331,42 @@ func TestRemoteBranchesAt(t *testing.T) {
 	if want := []string{"alpha", "fix/a", "main", "zeta"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
-	got, _ = r.RemoteBranchesAt(ctx, "origin", other)
+	got, err = r.RemoteBranchesAt(ctx, "origin", other)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if want := []string{"elsewhere"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 	if _, err := r.RemoteBranchesAt(ctx, "or*", c); err == nil {
 		t.Fatal("glob in remote must fail")
+	}
+}
+
+func TestCommitPlantedMergeHeadIsUndone(t *testing.T) {
+	tr := newTestRepo(t)
+	r := tr.open()
+	ctx := context.Background()
+	oldHead := mustHead(t, r)
+	tr.Git("checkout", "-q", "-b", "side")
+	tr.Write("side.txt", "s\n")
+	side := tr.Commit("side")
+	tr.Git("checkout", "-q", "main")
+	// The agent plants sequencer state; git would record side as a parent.
+	if err := os.WriteFile(filepath.Join(tr.Dir, ".git", "MERGE_HEAD"), []byte(side+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr.Write("a.txt", "a\n")
+	mustStage(t, r)
+	tree := mustWriteTree(t, r)
+	_, err := r.Commit(ctx, tree, CommitOptions{Message: "m"})
+	if err == nil || !strings.Contains(err.Error(), "unexpected parents") {
+		t.Fatalf("err = %v", err)
+	}
+	if h := mustHead(t, r); h != oldHead {
+		t.Fatalf("HEAD = %s, want %s", h, oldHead)
+	}
+	if got := tr.Git("diff", "--cached", "--name-only"); got != "a.txt" {
+		t.Fatalf("index: %q", got)
 	}
 }

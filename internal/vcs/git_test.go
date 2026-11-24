@@ -128,7 +128,7 @@ func TestRequireBranch(t *testing.T) {
 	}
 	for _, bad := range []string{
 		"", "-x", "main:refs/heads/x", "*", "a*b", "a?b", "a[b", "a\\b", "a^b", "a~1", "a b",
-		"a..b", "a@{u}", "@", "/a", "a/", "a//b", "a.", ".a", "a/.b", "a.lock", "a/b.lock/c", "a\x7fb", "a\nb",
+		"a..b", "a@{u}", "@", "/a", "a/", "a//b", "a.", ".a", "a/.b", "a.lock", "a/b.lock/c", "a\x7fb", "a\nb", "HEAD",
 	} {
 		if err := requireBranch("branch", bad); err == nil {
 			t.Errorf("%q accepted", bad)

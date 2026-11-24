@@ -288,7 +288,7 @@ func requireBranch(what, s string) error {
 		return err
 	}
 	bad := func() error { return fmt.Errorf("%s %q is not a valid branch name", what, s) }
-	if s == "@" || strings.ContainsAny(s, " ~^:?*[\\") || strings.Contains(s, "..") ||
+	if s == "@" || s == "HEAD" || strings.ContainsAny(s, " ~^:?*[\\") || strings.Contains(s, "..") ||
 		strings.Contains(s, "@{") || strings.Contains(s, "//") ||
 		strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") ||
 		strings.HasSuffix(s, ".") || strings.ContainsRune(s, 0x7f) {

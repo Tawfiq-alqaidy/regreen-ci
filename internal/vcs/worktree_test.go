@@ -34,7 +34,7 @@ func TestWorktreeIsolation(t *testing.T) {
 	tr := newTestRepo(t)
 	r := tr.open()
 	ctx := context.Background()
-	base, _ := r.Head(ctx)
+	base := mustHead(t, r)
 	tr.Write("README.md", "dirty\n")
 	tr.Write("untracked.txt", "u\n")
 	tr.Write("staged.txt", "s\n")
@@ -49,7 +49,7 @@ func TestWorktreeIsolation(t *testing.T) {
 	if !samePath(t, wt.Dir(), wtPath) {
 		t.Fatalf("worktree dir %q, want %q", wt.Dir(), wtPath)
 	}
-	if h, _ := wt.Head(ctx); h != base {
+	if h := mustHead(t, wt); h != base {
 		t.Fatalf("worktree HEAD %s", h)
 	}
 	if _, ok, _ := wt.CurrentBranch(ctx); ok {
@@ -64,7 +64,7 @@ func TestWorktreeIsolation(t *testing.T) {
 	if err := wt.StageAll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	tree, _ := wt.WriteTree(ctx)
+	tree := mustWriteTree(t, wt)
 	if _, err := wt.Commit(ctx, tree, CommitOptions{Message: "in worktree"}); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestWorktreeIsolation(t *testing.T) {
 func TestAddWorktreeRefusesInsideRepo(t *testing.T) {
 	tr := newTestRepo(t)
 	r := tr.open()
-	base, _ := r.Head(context.Background())
+	base := mustHead(t, r)
 	for _, p := range []string{
 		filepath.Join(tr.Dir, "sub", "wt"),
 		tr.Dir,
@@ -103,7 +103,7 @@ func TestAddWorktreeRefusesInsideRepo(t *testing.T) {
 func TestAddWorktreeRefusesSymlinkIntoRepo(t *testing.T) {
 	tr := newTestRepo(t)
 	r := tr.open()
-	base, _ := r.Head(context.Background())
+	base := mustHead(t, r)
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(tr.Dir, link); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
@@ -124,7 +124,7 @@ func TestAddWorktreeRejectsBadCommit(t *testing.T) {
 func TestAddWorktreeRunsNoHooks(t *testing.T) {
 	tr := newTestRepo(t)
 	r := tr.open()
-	base, _ := r.Head(context.Background())
+	base := mustHead(t, r)
 	marker := filepath.Join(t.TempDir(), "ran")
 	writeHook(t, tr, "post-checkout", "echo x > '"+filepath.ToSlash(marker)+"'")
 	if _, err := r.AddWorktree(context.Background(), filepath.Join(t.TempDir(), "wt"), base); err != nil {
@@ -139,13 +139,13 @@ func TestCheckoutDetached(t *testing.T) {
 	tr := newTestRepo(t)
 	r := tr.open()
 	ctx := context.Background()
-	first, _ := r.Head(ctx)
+	first := mustHead(t, r)
 	tr.Write("two.txt", "2\n")
 	tr.Commit("two")
 	if err := r.CheckoutDetached(ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	if h, _ := r.Head(ctx); h != first {
+	if h := mustHead(t, r); h != first {
 		t.Fatalf("HEAD %s", h)
 	}
 	if _, ok, _ := r.CurrentBranch(ctx); ok {
@@ -163,7 +163,7 @@ func TestRemoveWorktreeNotForced(t *testing.T) {
 	tr := newTestRepo(t)
 	r := tr.open()
 	ctx := context.Background()
-	base, _ := r.Head(ctx)
+	base := mustHead(t, r)
 	p := filepath.Join(t.TempDir(), "wt")
 	wt, err := r.AddWorktree(ctx, p, base)
 	if err != nil {
