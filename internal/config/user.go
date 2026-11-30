@@ -54,6 +54,15 @@ func UserConfigPath() (string, error) {
 	return filepath.Join(dir, "regreen", "config.yml"), nil
 }
 
+// UnknownAgentError is part of LoadUser's error when the agent key names an
+// agent regreen does not know, so a caller can tell that problem apart from
+// the others (errors.As).
+type UnknownAgentError struct{ Agent string }
+
+func (e *UnknownAgentError) Error() string {
+	return fmt.Sprintf("agent: %q must be one of claude-code, codex, other", e.Agent)
+}
+
 // LoadUser reads the user config at path. A missing file is not an error:
 // it returns DefaultUser().
 func LoadUser(ctx context.Context, path string) (*User, error) {
@@ -82,7 +91,7 @@ func LoadUser(ctx context.Context, path string) (*User, error) {
 		case "claude-code", "codex", "other":
 			u.Agent = agent
 		default:
-			problems = append(problems, fmt.Errorf("agent: %q must be one of claude-code, codex, other", agent))
+			problems = append(problems, &UnknownAgentError{Agent: agent})
 		}
 	}
 	if raw.Watch != nil {

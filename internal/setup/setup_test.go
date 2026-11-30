@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/config"
+	"github.com/Tawfiq-alqaidy/regreen-ci/internal/policy"
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/vcs"
 )
 
@@ -95,9 +96,17 @@ func TestTemplateIsValidConfig(t *testing.T) {
 	if p.MaxChangedLines != 200 || p.MaxDeletedLines != 50 || p.MaxAttempts != 2 || p.EditScope != "files_in_errors" {
 		t.Errorf("policy = %+v", p)
 	}
-	want := []string{".claude/settings.json", ".codex/rules/**", ".mcp.json"}
+	want := []string{".claude/**", ".codex/**", ".mcp.json"}
 	if strings.Join(p.ProtectedFiles, ",") != strings.Join(want, ",") {
 		t.Errorf("protected_files = %v", p.ProtectedFiles)
+	}
+	// Hooks, commands and other files under the agents' directories can run
+	// or steer the agent, not only the settings files.
+	for _, f := range []string{".claude/settings.json", ".claude/settings.local.json", ".claude/hooks/pre.sh",
+		".claude/commands/fix.md", ".codex/rules/regreen.rules", ".codex/config.toml", ".mcp.json"} {
+		if _, ok := policy.IsProtected(f, p.ProtectedFiles); !ok {
+			t.Errorf("%s is not protected by the template", f)
+		}
 	}
 	if !strings.Contains(regreenTemplate, "Replace") {
 		t.Error("template does not tell the user to replace the check")

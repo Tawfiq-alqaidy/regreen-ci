@@ -10,10 +10,12 @@ checks:
 
 policy:
   # Extra files an agent may never change (patterns; regreen.yml, .github and
-  # the git hook directories are always protected).
+  # the git hook directories are always protected). The agents' own
+  # directories hold settings, hooks and commands that can run or steer an
+  # agent, so they are protected whole.
   protected_files:
-    - .claude/settings.json
-    - .codex/rules/**
+    - .claude/**
+    - .codex/**
     - .mcp.json
   # Text a fix may not add to any file, for example "eslint-disable".
   forbidden_patterns: []

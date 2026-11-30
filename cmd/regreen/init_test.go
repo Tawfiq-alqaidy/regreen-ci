@@ -126,9 +126,20 @@ func TestInitBrokenUserConfigIsWarning(t *testing.T) {
 	if err := os.WriteFile(want, []byte("agent: gemini\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// An agent name init does not know is treated as "other", with a
+	// warning: init goes on and gives the hint for other agents.
 	code, stdout, stderr := runInitCmd()
-	if code != exitOK || !strings.Contains(stderr, "ignoring the user config") || !strings.Contains(stdout, "created regreen.yml") {
-		t.Errorf("code %d, stdout %q, stderr %q", code, stdout, stderr)
+	if code != exitOK || !strings.Contains(stderr, `unknown agent "gemini"`) || !strings.Contains(stderr, `treated as "other"`) ||
+		!strings.Contains(stdout, "created regreen.yml") || !strings.Contains(stdout, "skipped: Configure your agent") {
+		t.Errorf("unknown agent: code %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	// A user config that is broken in another way is ignored with a warning.
+	if err := os.WriteFile(want, []byte("agent: [x]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runInitCmd()
+	if code != exitOK || !strings.Contains(stderr, "ignoring the user config") || !strings.Contains(stdout, "regreen.yml") {
+		t.Errorf("broken config: code %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 }
 

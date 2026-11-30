@@ -27,7 +27,7 @@ func TestRepositoryRegreenYmlParses(t *testing.T) {
 	if !slices.Equal(names, []string{"vet", "lint"}) {
 		t.Fatalf("checks = %v, want vet and lint", names)
 	}
-	for _, p := range []string{".claude/settings.json", ".codex/rules/**", ".mcp.json"} {
+	for _, p := range []string{".claude/**", ".codex/**", ".mcp.json"} {
 		if !slices.Contains(cfg.Policy.ProtectedFiles, p) {
 			t.Errorf("protected_files = %v, missing %s", cfg.Policy.ProtectedFiles, p)
 		}

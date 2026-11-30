@@ -90,7 +90,9 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 
 // userAgent returns the agent from the per-user config, or "" when there is
 // none. A broken user config is a warning, not a reason to stop: init works
-// without it.
+// without it. An agent name init does not know (perhaps one a later version
+// added) is treated as "other": init writes no agent files and prints the
+// hint for other agents.
 func userAgent(ctx context.Context, stderr io.Writer) string {
 	path, err := config.UserConfigPath()
 	if err != nil {
@@ -98,6 +100,10 @@ func userAgent(ctx context.Context, stderr io.Writer) string {
 	}
 	u, err := config.LoadUser(ctx, path)
 	if err != nil {
+		if ua, ok := errors.AsType[*config.UnknownAgentError](err); ok {
+			_, _ = fmt.Fprintf(stderr, "regreen init: the user config names unknown agent %q; it is treated as \"other\"\n", ua.Agent)
+			return "other"
+		}
 		_, _ = fmt.Fprintf(stderr, "regreen init: ignoring the user config: %v\n", err)
 		return ""
 	}

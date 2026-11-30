@@ -9,11 +9,12 @@ checks:
     run: make lint
 
 policy:
-  # Agent configuration that decides what an agent may run; regreen.yml,
-  # .github and the git hook directories are always protected.
+  # Agent configuration (settings, hooks, commands, MCP servers) that decides
+  # what an agent runs; regreen.yml, .github and the git hook directories are
+  # always protected.
   protected_files:
-    - .claude/settings.json
-    - .codex/rules/**
+    - .claude/**
+    - .codex/**
     - .mcp.json
   forbidden_patterns: []
   max_changed_lines: 200
