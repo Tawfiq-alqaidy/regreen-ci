@@ -160,7 +160,15 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 		return res, nil
 	}
 
-	if err := work.StageAll(ctx); err != nil {
+	// A call cancelled while the commands ran stops here and undoes their
+	// changes.
+	wctx, done, err := writeContext(ctx, gitWriteTimeout)
+	if err != nil {
+		return AutofixResult{}, s.discarded(ctx, fc, err)
+	}
+	err = work.StageAll(wctx)
+	done()
+	if err != nil {
 		if errors.Is(err, vcs.ErrIndexFlags) {
 			// Set while the commands ran; discarding would overwrite the
 			// flagged files, so the changes are left where they are.
@@ -188,7 +196,12 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 			"Next: edit the files inside the workdir %s yourself, then call submit_fix.", formatReasons(reasons), note, res.Workdir)
 		return res, nil
 	}
-	hash, err := work.Commit(ctx, tree, vcs.CommitOptions{Message: autofixMessage(check.Name, failureID)})
+	wctx, done, err = writeContext(ctx, gitWriteTimeout)
+	if err != nil {
+		return AutofixResult{}, s.discarded(ctx, fc, err)
+	}
+	hash, err := work.Commit(wctx, tree, vcs.CommitOptions{Message: autofixMessage(check.Name, failureID)})
+	done()
 	if err != nil {
 		return AutofixResult{}, s.discarded(ctx, fc, fmt.Errorf("commit the fix command's changes: %w", err))
 	}
@@ -235,7 +248,8 @@ func findCheck(cfg *config.Repo, name string) (config.Check, bool) {
 //     changes are thrown away (RestoreClean).
 func (s *Service) discard(ctx context.Context, fc *fixContext) (string, error) {
 	work := fc.work
-	ctx2 := context.WithoutCancel(ctx)
+	ctx2, done := uncancelled(ctx, gitWriteTimeout)
+	defer done()
 	var (
 		note string
 		err  error

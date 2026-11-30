@@ -300,7 +300,13 @@ func (s *Service) prepareWorktree(ctx context.Context, t target, branch, path, c
 	if errors.Is(err, fs.ErrNotExist) {
 		// A worktree directory deleted by hand is still registered and
 		// would make git refuse the path.
-		if err := s.o.Repo.PruneWorktrees(ctx); err != nil {
+		wctx, done, err := writeContext(ctx, gitWriteTimeout)
+		if err != nil {
+			return "", err
+		}
+		err = s.o.Repo.PruneWorktrees(wctx)
+		done()
+		if err != nil {
 			return "", fmt.Errorf("prune stale worktrees: %w", err)
 		}
 		// Checked again right before git creates the path: the fetch above
@@ -308,7 +314,15 @@ func (s *Service) prepareWorktree(ctx context.Context, t target, branch, path, c
 		if err := s.checkWorktreePath(path); err != nil {
 			return unsafeWorktreePath(err), nil
 		}
-		if _, err := s.o.Repo.AddWorktree(ctx, path, commit); err != nil {
+		// AddWorktree also makes the new tree a full checkout, or removes
+		// it again; all of it runs to the end.
+		wctx, done, err = writeContext(ctx, gitWriteTimeout)
+		if err != nil {
+			return "", err
+		}
+		_, err = s.o.Repo.AddWorktree(wctx, path, commit)
+		done()
+		if err != nil {
 			return "", fmt.Errorf("create a worktree at %s: %w", path, err)
 		}
 		return "", nil
@@ -338,7 +352,13 @@ func (s *Service) prepareWorktree(ctx context.Context, t target, branch, path, c
 		return "The worktree " + path + " has uncommitted changes on another commit; " +
 			"commit, move or discard them, then call wait_for_ci again.", nil
 	default:
-		if err := work.CheckoutDetached(ctx, commit); err != nil {
+		wctx, done, err := writeContext(ctx, gitWriteTimeout)
+		if err != nil {
+			return "", err
+		}
+		err = work.CheckoutDetached(wctx, commit)
+		done()
+		if err != nil {
 			return "", fmt.Errorf("check out %s in %s: %w", commit, path, err)
 		}
 	}
@@ -346,7 +366,13 @@ func (s *Service) prepareWorktree(ctx context.Context, t target, branch, path, c
 	// it (the agent can write its configuration); its skip-worktree entries
 	// would make every later tool fail. It is regreen's own tree, so it is
 	// made a full checkout again.
-	if err := work.MakeFullCheckout(ctx); err != nil {
+	wctx, done, err := writeContext(ctx, gitWriteTimeout)
+	if err != nil {
+		return "", err
+	}
+	err = work.MakeFullCheckout(wctx)
+	done()
+	if err != nil {
 		if errors.Is(err, vcs.ErrIndexFlags) {
 			// Only the agent or a command can have set marks in regreen's
 			// own worktree (indexFlagsError), so clearing them is safe.
@@ -393,7 +419,13 @@ func (s *Service) cleanUpWorktree(ctx context.Context, t target, claim state.Cla
 			slog.String("path", dir))
 		return
 	}
-	if err := s.o.Repo.RemoveWorktree(ctx, dir); err != nil {
+	wctx, done, err := writeContext(ctx, gitWriteTimeout)
+	if err != nil {
+		return
+	}
+	err = s.o.Repo.RemoveWorktree(wctx, dir)
+	done()
+	if err != nil {
 		s.log.WarnContext(ctx, "could not remove the worktree",
 			slog.String("path", dir), slog.String("error", strconv.Quote(err.Error())))
 	}

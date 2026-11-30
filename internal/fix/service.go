@@ -38,6 +38,14 @@ const (
 // closeWait bounds how long Close waits for the call in flight.
 const closeWait = 15 * time.Second
 
+// Timeouts of the git steps that write (see writeContext). They replace the
+// call's cancellation, so they are generous: a slow disk, a large index or a
+// pre-push hook must not be cut off half-way.
+const (
+	gitWriteTimeout = 2 * time.Minute
+	pushTimeout     = 5 * time.Minute
+)
+
 const (
 	// defaultRemote is used when the current branch has no upstream (A10).
 	defaultRemote = "origin"
@@ -196,6 +204,29 @@ func (s *Service) callContext(ctx context.Context) (context.Context, context.Can
 		stop()
 		cancel()
 	}
+}
+
+// uncancelled returns the context a git step that writes runs under: ctx
+// without its cancellation, ended only by the timeout d. Cancelling a call
+// (Close, or a client that disconnects) kills whatever runs under the call's
+// context; git killed half-way through a write leaves .git/index.lock or a
+// ref lock that the developer must remove by hand, or a half-made stash,
+// commit or worktree. Such a step is short next to a check command, so it is
+// let finish.
+func uncancelled(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), d)
+}
+
+// writeContext is uncancelled for a step that starts a new write: once the
+// call is cancelled, it starts nothing and returns the context's error, so
+// that a cancelled call stops between writes instead of going on to commit
+// or push.
+func writeContext(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, fmt.Errorf("the call was cancelled: %w", err)
+	}
+	wctx, done := uncancelled(ctx, d)
+	return wctx, done, nil
 }
 
 type progressKey struct{}

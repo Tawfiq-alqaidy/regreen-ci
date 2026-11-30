@@ -172,11 +172,16 @@ func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (Sub
 		return SubmitResult{}, fmt.Errorf("walk the fix chain: %w", err)
 	}
 	attempt := headChain.Attempts + 1
-	hash, err := work.Commit(ctx, tree, vcs.CommitOptions{
+	wctx, done, err := writeContext(ctx, gitWriteTimeout)
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("nothing was committed or pushed and no attempt was counted: %w", err)
+	}
+	hash, err := work.Commit(wctx, tree, vcs.CommitOptions{
 		Message: BuildMessage(summary, failureID, attempt),
 		// The autofix commits may already hold the whole fix.
 		AllowEmpty: tree == headTree,
 	})
+	done()
 	if err != nil {
 		now, headErr := work.Head(context.WithoutCancel(ctx))
 		return SubmitResult{}, commitFailure(err, head, now, headErr)
@@ -389,7 +394,15 @@ func (s *Service) unpushedAttempt(ctx context.Context, fc *fixContext, failureID
 // index.
 func (s *Service) stagedTree(ctx context.Context, fc *fixContext) (string, error) {
 	work := fc.work
-	if err := work.StageAll(ctx); err != nil {
+	// The second staging runs after the checks: a call cancelled while they
+	// ran stops here.
+	wctx, done, err := writeContext(ctx, gitWriteTimeout)
+	if err != nil {
+		return "", err
+	}
+	err = work.StageAll(wctx)
+	done()
+	if err != nil {
 		if errors.Is(err, vcs.ErrIndexFlags) {
 			return "", indexFlagsError(fc, err)
 		}
@@ -449,8 +462,15 @@ func (s *Service) checkParent(ctx context.Context, work *vcs.Repo, hash, parent 
 // rejection: the commit stays in the workdir and a repeated submit_fix
 // pushes it again.
 func (s *Service) push(ctx context.Context, fc *fixContext, hash string) (SubmitResult, error) {
+	wctx, done, err := writeContext(ctx, pushTimeout)
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("%s was not pushed: %w; the fix stays committed in the workdir: call submit_fix again with the same failure_id to push it",
+			hash, err)
+	}
 	s.progress(ctx, "pushing "+short(hash)+" to "+fc.claim.Remote+"/"+fc.claim.Branch)
-	if err := fc.work.Push(ctx, fc.claim.Remote, hash, fc.claim.Branch); err != nil {
+	err = fc.work.Push(wctx, fc.claim.Remote, hash, fc.claim.Branch)
+	done()
+	if err != nil {
 		return SubmitResult{}, fmt.Errorf("push %s to %s/%s: %w; the fix stays committed in the workdir: call submit_fix again with the same failure_id to retry the push",
 			hash, fc.claim.Remote, fc.claim.Branch, err)
 	}
