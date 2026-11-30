@@ -80,6 +80,16 @@ func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (Sub
 	if fc.alreadyPushed != "" {
 		return s.pushedResult(fc, fc.alreadyPushed), nil
 	}
+	// An agent with no attempts left gets gave_up before anything is
+	// staged, judged or counted.
+	if maxAttempts := fc.cfg.Policy.MaxAttempts; fc.attemptsUsed >= maxAttempts {
+		s.log.InfoContext(ctx, "fix attempts used up", slog.String("commit", fc.commit), slog.Int("attempts_used", fc.attemptsUsed))
+		return SubmitResult{
+			Status: submitGaveUp,
+			Message: fmt.Sprintf("All %d fix attempts for this failure are used up. Stop: do not edit, commit or push anything more for it, "+
+				"and report the failure to the developer.", maxAttempts),
+		}, nil
+	}
 	if hash, ok, err := s.unpushedAttempt(ctx, fc, failureID); err != nil {
 		return SubmitResult{}, err
 	} else if ok {
@@ -109,14 +119,6 @@ func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (Sub
 	}
 	if !linear {
 		return s.reject(ctx, fc, sub, []Reason{unexpectedCommits(fc)}), nil
-	}
-	if maxAttempts := fc.cfg.Policy.MaxAttempts; fc.attemptsUsed >= maxAttempts {
-		s.log.InfoContext(ctx, "fix attempts used up", slog.String("commit", fc.commit), slog.Int("attempts_used", fc.attemptsUsed))
-		return SubmitResult{
-			Status: submitGaveUp,
-			Message: fmt.Sprintf("All %d fix attempts for this failure are used up. Stop: do not edit, commit or push anything more for it, "+
-				"and report the failure to the developer.", maxAttempts),
-		}, nil
 	}
 
 	// Every commit above the failing commit is pushed too, so each is

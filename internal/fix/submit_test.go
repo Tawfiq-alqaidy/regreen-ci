@@ -1235,3 +1235,39 @@ func TestSubmitFixJudgesAnUnpushedAttemptAgain(t *testing.T) {
 		t.Fatalf("again %+v, %v, rejections %d", again, err, e.rejections(c))
 	}
 }
+
+// With every attempt used up, submit_fix answers gave_up before it looks at
+// the history or stages anything: a commit of the agent's own on top is
+// not judged or counted, and the index is left as it was.
+func TestSubmitFixGivesUpBeforeJudgingHistory(t *testing.T) {
+	t.Parallel()
+	e, c := fixEnv(t, lintOnlyConfig("2"))
+	tr := e.tr
+	for range 2 {
+		if _, err := e.store.AddRejection(testRepoKey, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The agent commits on its own (no Regreen-Fix trailer), then edits on.
+	tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "1", 1))
+	own := tr.Commit("my own commit")
+	tr.Write("src/b.go", "package src\n\n// unstaged\n")
+	index := tr.Git("ls-files", "-s")
+	res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "gave_up" || len(res.Reasons) != 0 {
+		t.Fatalf("result %+v", res)
+	}
+	if e.rejections(c) != 2 {
+		t.Fatalf("rejections = %d, want 2", e.rejections(c))
+	}
+	if tr.Git("ls-files", "-s") != index || tr.Git("diff", "--cached", "--name-only") != "" ||
+		tr.Git("diff", "--name-only") != "src/b.go" || tr.Git("rev-parse", "HEAD") != own {
+		t.Fatal("the index or HEAD changed")
+	}
+	if remoteTip(t, tr) != c {
+		t.Fatal("pushed")
+	}
+}
