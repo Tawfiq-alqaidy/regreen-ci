@@ -94,7 +94,7 @@ func (e *env) verifyRemote() verify.Result {
 	res, err := verify.Run(context.Background(), verify.Options{
 		Repo:     repo,
 		Provider: func(context.Context) (ci.Provider, error) { return e.ci, nil },
-		CIRepo:   ci.Repo{Host: "example.invalid", Owner: "owner", Name: "repo"},
+		CIRepo:   func(context.Context) (ci.Repo, error) { return standInRepo, nil },
 	}, verify.Request{Head: head})
 	if err != nil {
 		e.t.Fatalf("verify.Run(%s): %v", head, err)
@@ -399,5 +399,31 @@ func TestHookFailsClosedForSubmitFix(t *testing.T) {
 	}
 	if runs := e.hookRuns(); !slices.Equal(runs, []string{"pre-push origin ERROR"}) {
 		t.Fatalf("stand-in runs = %q, want one run that could not verify", runs)
+	}
+}
+
+// The installed hook does not block an ordinary push to a new, empty
+// repository given by path (git passes the path, not a remote name, to the
+// hook): with no fix commit in the pushed history it passes. A push that
+// carries a fix commit there is refused, since there is no protected base
+// branch to judge it against.
+func TestHookPassesOrdinaryPushToANewRepository(t *testing.T) {
+	skipHookOnWindows(t)
+	t.Parallel()
+	e, _ := startHandFix(t)
+	e.install()
+	e.dumpCI()
+	mirror := filepath.Join(t.TempDir(), "mirror.git")
+	git(t, filepath.Dir(mirror), "init", "-q", "--bare", mirror)
+	if out, err := gitTry(e.dev, "push", mirror, "feature"); err != nil {
+		t.Fatalf("ordinary push to a new repository blocked:\n%s", out)
+	}
+	e.handFix(badFix)
+	out, err := gitTry(e.dev, "push", mirror, "feature")
+	if err == nil || !strings.Contains(out, "configured remote that has a default branch") {
+		t.Fatalf("push of a fix commit to a new repository: err %v, output:\n%s", err, out)
+	}
+	if runs := e.hookRuns(); !slices.Equal(runs, []string{"pre-push " + mirror + " PASS", "pre-push " + mirror + " ERROR"}) {
+		t.Fatalf("stand-in runs = %q", runs)
 	}
 }

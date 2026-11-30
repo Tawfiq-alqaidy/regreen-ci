@@ -24,12 +24,13 @@ import (
 // stand-in for the CLI.
 //
 // What is real in those scenarios: git and its hook machinery, the hook
-// script exactly as setup.Run writes it, verify.ParsePrePush on what git
-// writes to the hook's stdin, verify.Run with the policy read from the
-// remote's default branch, and verify.Text. What is a stand-in: the CLI
-// wrapper (runStandIn below copies what cmd/regreen does in --pre-push mode)
-// and the CI provider, which is the scenario's fakeCI, handed over through a
-// file in the repository's git directory.
+// script exactly as setup.Run writes it, and verify.PrePush, the whole
+// pre-push flow cmd/regreen runs (parsing what git writes to the hook's
+// stdin, the base from the remote's default branch, verify.Run, the
+// reports). What is a stand-in: the thin CLI wrapper around it (flag parsing
+// and exit codes, runStandIn below), the CI provider, which is the
+// scenario's fakeCI handed over through a file in the repository's git
+// directory, and the CI repository named to it.
 
 // standInName is the name the hook looks up on PATH.
 const standInName = "regreen"
@@ -129,11 +130,14 @@ func (e *env) hookRuns() []string {
 	return strings.Split(strings.TrimSpace(string(b)), "\n")
 }
 
+// standInRepo is the CI repository the stand-in names to the fake CI.
+var standInRepo = ci.Repo{Host: "example.invalid", Owner: "owner", Name: "repo"}
+
 // runStandIn is the stand-in for "regreen verify --pre-push <remote> <url>".
-// It follows cmd/regreen's prePush: parse the refs git writes on stdin,
-// require a configured remote, judge every ref that is not a delete with
-// verify.Run (base: the remote's default branch), print verify.Text, and
-// exit 1 when any ref fails or cannot be verified.
+// Only what must be fake lives here: the CI provider (the scenario's fakeCI,
+// read from the file dumpCI wrote) and the CI repository it is asked about.
+// The hook's whole flow is verify.PrePush, the function cmd/regreen calls.
+// It logs one line per run: "pre-push <remote> PASS|FAIL|ERROR".
 func runStandIn(args []string) int {
 	if len(args) != 4 || args[0] != "verify" || args[1] != "--pre-push" {
 		fmt.Fprintf(os.Stderr, "regreen stand-in: unexpected arguments %q\n", args)
@@ -167,39 +171,20 @@ func runStandIn(args []string) int {
 	}
 	f.logs = d.Logs
 
-	refs, err := verify.ParsePrePush(os.Stdin)
-	if err != nil {
-		return fail(fmt.Errorf("read the pushed refs: %w", err))
-	}
-	if _, err := repo.RemoteURL(ctx, remote); err != nil {
-		return fail(fmt.Errorf("remote %q is not configured: %w", remote, err))
-	}
 	o := verify.Options{
 		Repo:     repo,
 		Provider: func(context.Context) (ci.Provider, error) { return f, nil },
-		CIRepo:   ci.Repo{Host: "example.invalid", Owner: "owner", Name: "repo"},
-		Remote:   remote,
+		CIRepo:   func(context.Context) (ci.Repo, error) { return standInRepo, nil },
 	}
-	code, verdicts := 0, []string{}
-	for _, ref := range refs {
-		if ref.Deletes() {
-			continue
-		}
-		res, err := verify.Run(ctx, o, verify.Request{Head: ref.LocalSHA})
-		if err != nil {
-			verdicts = append(verdicts, "ERROR")
-			code = fail(err)
-			continue
-		}
-		verify.Text(os.Stdout, res)
-		if res.OK {
-			verdicts = append(verdicts, "PASS")
-		} else {
-			verdicts = append(verdicts, "FAIL")
-			code = 1
-		}
+	ok, err := verify.PrePush(ctx, o, remote, os.Stdin, os.Stdout)
+	verdict, code := "PASS", 0
+	switch {
+	case err != nil:
+		verdict, code = "ERROR", fail(err)
+	case !ok:
+		verdict, code = "FAIL", 1
 	}
-	logLine := fmt.Sprintf("pre-push %s %s\n", remote, strings.Join(verdicts, ","))
+	logLine := fmt.Sprintf("pre-push %s %s\n", remote, verdict)
 	if lf, err := os.OpenFile(filepath.Join(common, hookLogFile), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil { //nolint:gosec // G304: the test's own file
 		_, _ = lf.WriteString(logLine)
 		_ = lf.Close()

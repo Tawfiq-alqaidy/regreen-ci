@@ -561,6 +561,39 @@ func TestStackedRangeJudgesEveryFixCommit(t *testing.T) {
 	if e.factoryN != 1 || e.prov.StatusCalls(root1) != 1 || e.prov.StatusCalls(root2) != 1 {
 		t.Errorf("factory %d, status calls %d %d", e.factoryN, e.prov.StatusCalls(root1), e.prov.StatusCalls(root2))
 	}
+	// The CI repository is resolved once, however many roots are asked about.
+	if e.ciRepoN != 1 {
+		t.Errorf("CI repository resolved %d times, want 1", e.ciRepoN)
+	}
+}
+
+// The CI repository is resolved only when a fix commit has to be judged, so
+// a remote whose URL names no CI repository (a path, file://) does not stop
+// an ordinary push.
+func TestCIRepoIsResolvedLazily(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, testConfig)
+	tr.Failing("feature")
+	e := newTestEnv(tr)
+	e.ciRepoErr = errors.New("no CI repository in this URL")
+	if res := e.mustRun(tr.Git("rev-parse", "HEAD")); !res.OK || e.ciRepoN != 0 {
+		t.Fatalf("ordinary push: result %+v, CI repository resolved %d times; want a pass without it", res, e.ciRepoN)
+	}
+
+	root := tr.Git("rev-parse", "HEAD")
+	e.prov.fail(root)
+	tr.Write("src/a.go", "package src\n\nfunc A() { _ = 1 }\n")
+	fix := tr.Attempt("f1", 1)
+	if res, err := e.run(fix); !errors.Is(err, e.ciRepoErr) {
+		t.Fatalf("fix commit: result %+v, err %v; want the CI repository error", res, err)
+	}
+
+	// No way to name the CI repository at all is an error too, never a pass.
+	o := e.options(tr.Repo)
+	o.CIRepo = nil
+	if res, err := Run(context.Background(), o, Request{Head: fix}); err == nil {
+		t.Fatalf("no CIRepo: result %+v, want an error", res)
+	}
 }
 
 func TestReplaceRefDoesNotHideAFixCommit(t *testing.T) {

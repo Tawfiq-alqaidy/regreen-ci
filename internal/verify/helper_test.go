@@ -283,12 +283,14 @@ func (p *fakeProvider) FailureLog(ctx context.Context, _ ci.Repo, id string) (ci
 }
 
 // testEnv runs verify over a test repository with a fake provider and
-// counts how often the provider factory is called.
+// counts how often the provider factory and the CI repository are asked for.
 type testEnv struct {
 	tr        *testRepo
 	prov      *fakeProvider
 	factoryN  int
 	factoryEr error
+	ciRepoN   int
+	ciRepoErr error
 }
 
 func newTestEnv(tr *testRepo) *testEnv {
@@ -306,7 +308,13 @@ func (e *testEnv) options(repo *vcs.Repo) Options {
 			}
 			return e.prov, nil
 		},
-		CIRepo: ci.Repo{Host: "example.invalid", Owner: "owner", Name: "repo"},
+		CIRepo: func(context.Context) (ci.Repo, error) {
+			e.ciRepoN++
+			if e.ciRepoErr != nil {
+				return ci.Repo{}, e.ciRepoErr
+			}
+			return ci.Repo{Host: "example.invalid", Owner: "owner", Name: "repo"}, nil
+		},
 		Logger: slog.New(slog.DiscardHandler),
 	}
 }

@@ -2,11 +2,15 @@ package verify
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/Tawfiq-alqaidy/regreen-ci/internal/vcs"
 )
 
 // Limits on the pre-push input.
@@ -14,6 +18,119 @@ const (
 	maxPrePushLines = 1000
 	maxPrePushBytes = 1 << 20
 )
+
+// maxHistoryCommits bounds the walk over a pushed history that has no base
+// to compare against. A longer history fails closed.
+const maxHistoryCommits = 100_000
+
+// Why a push has no base branch to read the policy from.
+const (
+	whyURL       = "the push goes to a URL, not to a configured remote"
+	whyNoDefault = "the remote has no default branch"
+)
+
+// PrePush is the whole of "regreen verify --pre-push <remote> <url>": it
+// reads the refs git writes on stdin, judges every ref the push updates
+// (deletes need nothing), and writes one report per ref to stdout, each
+// after a line naming the ref. ok is true only when every ref passed. A
+// non-nil error means some ref could not be verified; the other refs are
+// still judged and reported, so one run names every problem.
+//
+// remoteArg is the hook's first argument: a configured remote's name, or,
+// for `git push <url>`, the URL itself. The base is the remote's default
+// branch, never the ref's old remote tip, which the pusher wrote with an
+// earlier push. When there is no such base (remoteArg is not a configured
+// remote, or the remote has no default branch, as on the first push to a new
+// remote), the push passes only if no commit reachable from the pushed head
+// carries a Regreen-Fix trailer: a fix commit needs a protected base to be
+// judged against, and a hook that blocked every ordinary push to a new
+// remote would only teach developers --no-verify. Any other failure to ask
+// the remote is an error. o.Remote is ignored; remoteArg takes its place.
+// Nothing is asked of the remote, the provider or o.CIRepo when the push
+// updates no ref.
+func PrePush(ctx context.Context, o Options, remoteArg string, stdin io.Reader, stdout io.Writer) (ok bool, err error) {
+	return prePush(ctx, o, remoteArg, stdin, stdout, maxHistoryCommits)
+}
+
+// prePush is PrePush with the history bound as a parameter, for tests.
+func prePush(ctx context.Context, o Options, remoteArg string, stdin io.Reader, stdout io.Writer, historyLimit int) (bool, error) {
+	if o.Repo == nil {
+		return false, errors.New("verify: no repository")
+	}
+	refs, err := ParsePrePush(stdin)
+	if err != nil {
+		return false, fmt.Errorf("read the pushed refs: %w", err)
+	}
+	var updates []PushedRef
+	for _, ref := range refs {
+		if !ref.Deletes() {
+			updates = append(updates, ref)
+		}
+	}
+	if len(updates) == 0 {
+		return true, nil
+	}
+	configured, err := o.Repo.HasRemote(ctx, remoteArg)
+	if err != nil {
+		return false, fmt.Errorf("list the configured remotes: %w", err)
+	}
+	o.Remote = remoteArg
+
+	ok := true
+	var errs []error
+	for _, ref := range updates {
+		var res Result
+		var err error
+		if configured {
+			res, err = Run(ctx, o, Request{Head: ref.LocalSHA})
+			if errors.Is(err, vcs.ErrNoDefaultBranch) {
+				res, err = withoutBase(ctx, o.Repo, ref.LocalSHA, whyNoDefault, historyLimit)
+			}
+		} else {
+			res, err = withoutBase(ctx, o.Repo, ref.LocalSHA, whyURL, historyLimit)
+		}
+		label := "regreen verify: ref " + strconv.Quote(ref.RemoteRef) + "\n"
+		if err != nil {
+			ok = false
+			errs = append(errs, fmt.Errorf("ref %q: %w", ref.RemoteRef, err))
+			continue
+		}
+		_, _ = io.WriteString(stdout, label)
+		Text(stdout, res)
+		ok = ok && res.OK
+	}
+	return ok, errors.Join(errs...)
+}
+
+// withoutBase decides a pushed ref that has no base branch to read the
+// policy from: it passes when no commit reachable from head carries a
+// Regreen-Fix trailer, and is an error otherwise. Without a base there is no
+// telling which commits are new, so the whole history counts.
+func withoutBase(ctx context.Context, repo *vcs.Repo, head, why string, limit int) (Result, error) {
+	head, err := resolve(ctx, repo, "head", head)
+	if err != nil {
+		return Result{}, err
+	}
+	// In a shallow clone the walk stops at the boundary and would miss a fix
+	// commit below it.
+	shallow, err := repo.IsShallow(ctx)
+	if err != nil {
+		return Result{}, fmt.Errorf("check for a shallow clone: %w", err)
+	}
+	if shallow {
+		return Result{}, fmt.Errorf("%s, and the history cannot be checked for regreen fix commits: %s", why, fullHistoryHint)
+	}
+	has, err := repo.HistoryHasFix(ctx, head, limit)
+	if err != nil {
+		return Result{}, fmt.Errorf("%s, and the history could not be checked for regreen fix commits: %w", why, err)
+	}
+	if has {
+		return Result{}, fmt.Errorf("the pushed history has regreen fix commits, but %s, so there is no protected base "+
+			"branch to read the policy from; push them to a configured remote that has a default branch", why)
+	}
+	return Result{OK: true, Head: head,
+		Message: "no regreen fix commits in this push (" + why + "; checked the pushed history)"}, nil
+}
 
 // PushedRef is one line git gives a pre-push hook on stdin: a ref the push
 // updates or deletes.

@@ -59,9 +59,13 @@ type Options struct {
 	// each fix is built on, and (edit_scope files_in_errors) the failure logs
 	// of its chain root, come from it.
 	Provider func(context.Context) (ci.Provider, error)
-	CIRepo   ci.Repo      // which repository the provider is asked about
-	Remote   string       // default "origin"
-	Logger   *slog.Logger // nil discards
+	// CIRepo names the repository the provider is asked about. Like
+	// Provider it is called at most once, and only when a fix commit has to
+	// be judged: a remote whose URL names no CI repository (a path, a
+	// file:// URL) must not stop a push that holds no fix commit.
+	CIRepo func(context.Context) (ci.Repo, error)
+	Remote string       // default "origin"
+	Logger *slog.Logger // nil discards
 }
 
 // Request names the push to verify.
@@ -115,13 +119,16 @@ func Run(ctx context.Context, o Options, req Request) (Result, error) {
 
 // run holds the state of one Run.
 type run struct {
-	o        Options
-	shallow  bool
-	prov     ci.Provider
-	provErr  error
-	provSet  bool
-	files    map[string][]string        // error files per chain root
-	statuses map[string]ci.CommitStatus // CI status per commit
+	o         Options
+	shallow   bool
+	prov      ci.Provider
+	provErr   error
+	provSet   bool
+	ciRepo    ci.Repo
+	ciRepoErr error
+	ciRepoSet bool
+	files     map[string][]string        // error files per chain root
+	statuses  map[string]ci.CommitStatus // CI status per commit
 }
 
 func (r *run) run(ctx context.Context, req Request) (Result, error) {
@@ -336,6 +343,10 @@ func (r *run) errorFiles(ctx context.Context, cfg *config.Repo, root string) ([]
 	if err != nil {
 		return nil, err
 	}
+	ciRepo, err := r.repoID(ctx)
+	if err != nil {
+		return nil, err
+	}
 	st, err := r.status(ctx, root)
 	if err != nil {
 		return nil, err
@@ -345,7 +356,7 @@ func (r *run) errorFiles(ctx context.Context, cfg *config.Repo, root string) ([]
 		return nil, fmt.Errorf("list the files of %s: %w", root, err)
 	}
 	// The status was checked to name root; passing it saves a second call.
-	files, err := judge.ErrorFiles(ctx, prov, r.o.CIRepo, root, &st, cfg.Checks, known)
+	files, err := judge.ErrorFiles(ctx, prov, ciRepo, root, &st, cfg.Checks, known)
 	if err != nil {
 		return nil, fmt.Errorf("find the files the fix of %s may edit: %w", root, err)
 	}
@@ -364,7 +375,11 @@ func (r *run) status(ctx context.Context, commit string) (ci.CommitStatus, error
 	if err != nil {
 		return ci.CommitStatus{}, err
 	}
-	st, err := prov.CommitStatus(ctx, r.o.CIRepo, commit)
+	ciRepo, err := r.repoID(ctx)
+	if err != nil {
+		return ci.CommitStatus{}, err
+	}
+	st, err := prov.CommitStatus(ctx, ciRepo, commit)
 	if err != nil {
 		return ci.CommitStatus{}, fmt.Errorf("read the CI status of %s: %w", commit, err)
 	}
@@ -392,4 +407,20 @@ func (r *run) provider(ctx context.Context) (ci.Provider, error) {
 		}
 	}
 	return r.prov, r.provErr
+}
+
+// repoID calls Options.CIRepo at most once.
+func (r *run) repoID(ctx context.Context) (ci.Repo, error) {
+	if !r.ciRepoSet {
+		r.ciRepoSet = true
+		if r.o.CIRepo == nil {
+			r.ciRepoErr = errors.New("no CI repository configured")
+		} else {
+			r.ciRepo, r.ciRepoErr = r.o.CIRepo(ctx)
+		}
+		if r.ciRepoErr != nil {
+			r.ciRepoErr = fmt.Errorf("name the CI repository to ask about the fix commits: %w", r.ciRepoErr)
+		}
+	}
+	return r.ciRepo, r.ciRepoErr
 }

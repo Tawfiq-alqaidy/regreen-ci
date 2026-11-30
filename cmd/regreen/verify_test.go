@@ -396,7 +396,7 @@ func TestVerifyPrePush(t *testing.T) {
 	v := newVerifyRepo(t, goodFix)
 
 	code, stdout, stderr := execVerify(prePush(v.fix), "--pre-push", "origin", url)
-	if code != exitOK || !strings.HasPrefix(stdout, "regreen verify: PASS") || stderr != "" {
+	if code != exitOK || stdout != "regreen verify: ref \"refs/heads/feat\"\nregreen verify: PASS: 1 regreen fix commit(s) pass the policy of the base branch (base branch \"main\")\n" || stderr != "" {
 		t.Errorf("passing push: code %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 	// Zero refs pass; so does a delete.
@@ -438,4 +438,63 @@ func TestVerifyPrePushNeverUsesRemoteSHAAsBase(t *testing.T) {
 	if code, stdout, _ := execVerify(in, "--pre-push", "origin", "url"); code != exitError || !strings.Contains(stdout, "FAIL") {
 		t.Errorf("code %d, stdout %q", code, stdout)
 	}
+}
+
+// Ordinary pushes that hold no fix commit pass the hook, whatever the
+// remote: one whose URL is a path (no CI repository in it), a push to a URL
+// rather than a remote name, the first push to an empty remote, a remote
+// whose HEAD names a missing branch. (Regressions from the M4 review.)
+func TestVerifyPrePushOrdinaryPushes(t *testing.T) {
+	t.Run("path remote", func(t *testing.T) {
+		v := newVerifyRepo(t, goodFix)
+		backup := filepath.Join(t.TempDir(), "backup.git")
+		vgit(t, v.dir, "init", "--bare", "-q", backup)
+		vgit(t, backup, "symbolic-ref", "HEAD", "refs/heads/main")
+		vgit(t, v.dir, "push", "-q", backup, "main")
+		vgit(t, v.dir, "remote", "add", "backup", backup)
+		code, stdout, stderr := execVerify(prePush(v.main), "--pre-push", "backup", backup)
+		if code != exitOK || !strings.Contains(stdout, "PASS: no regreen fix commits") || stderr != "" {
+			t.Errorf("code %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+	})
+	t.Run("file url", func(t *testing.T) {
+		v := newVerifyRepo(t, goodFix)
+		url := "file://" + filepath.ToSlash(filepath.Join(t.TempDir(), "x.git"))
+		code, stdout, stderr := execVerify(prePush(v.main), "--pre-push", url, url)
+		if code != exitOK || !strings.Contains(stdout, "not to a configured remote; checked the pushed history") || stderr != "" {
+			t.Errorf("code %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+	})
+	t.Run("url instead of a remote name", func(t *testing.T) {
+		v := newVerifyRepo(t, goodFix)
+		url := "git@example.invalid:owner/repo.git"
+		code, stdout, stderr := execVerify(prePush(v.main), "--pre-push", url, url)
+		if code != exitOK || !strings.Contains(stdout, "PASS: no regreen fix commits") || stderr != "" {
+			t.Errorf("code %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+		// The same push with the fix commit in it fails closed and says why.
+		code, stdout, stderr = execVerify(prePush(v.fix), "--pre-push", url, url)
+		if code != exitError || stdout != "" || !strings.Contains(stderr, "configured remote that has a default branch") {
+			t.Errorf("with a fix: code %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+	})
+	t.Run("empty remote", func(t *testing.T) {
+		v := newVerifyRepo(t, goodFix)
+		empty := filepath.Join(filepath.Dir(v.dir), "remotes", "owner", "new.git")
+		vgit(t, v.dir, "init", "--bare", "-q", empty)
+		vgit(t, v.dir, "remote", "add", "fresh", "git@example.invalid:owner/new.git")
+		code, stdout, stderr := execVerify(prePush(v.main), "--pre-push", "fresh", "git@example.invalid:owner/new.git")
+		if code != exitOK || !strings.Contains(stdout, "remote has no default branch; checked the pushed history") || stderr != "" {
+			t.Errorf("code %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+	})
+	t.Run("HEAD on a missing branch", func(t *testing.T) {
+		v := newVerifyRepo(t, goodFix)
+		origin := filepath.Join(filepath.Dir(v.dir), "remotes", "owner", "repo.git")
+		vgit(t, origin, "symbolic-ref", "HEAD", "refs/heads/gone")
+		code, stdout, stderr := execVerify(prePush(v.failing), "--pre-push", "origin", "url")
+		if code != exitOK || !strings.Contains(stdout, "PASS") || stderr != "" {
+			t.Errorf("code %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+	})
 }

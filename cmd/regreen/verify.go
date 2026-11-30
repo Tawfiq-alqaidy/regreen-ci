@@ -34,13 +34,17 @@ Flags:
                      else HEAD.
   --base <commit>    Full commit hash of the base branch to read the policy
                      from. Default: the tip of the remote's default branch.
-  --repo <name>      CI repository as host/owner/name. Default: GITHUB_REPOSITORY
-                     (on github.com), else the remote's URL.
+  --repo <name>      CI repository as host/owner/name, needed only when there
+                     are fix commits to judge. Default: GITHUB_REPOSITORY (on
+                     github.com), else the remote's URL.
   --remote <name>    Remote to ask for the default branch. Default: origin.
   --pre-push         Run as a git pre-push hook: the arguments are the two that
-                     git passes (the remote's name and URL) and the pushed refs
-                     are read from stdin. --head, --base and --remote do not
-                     apply. The URL is not used and never printed.
+                     git passes (the remote's name, or the URL for a push to a
+                     URL, and the URL) and the pushed refs are read from stdin.
+                     --head, --base and --remote do not apply. The URL is not
+                     used and never printed. A push to a URL, or to a remote
+                     with no default branch, passes only when no commit in the
+                     pushed history is a regreen fix commit.
 
 Commit hashes must be given in full, in lower case; names such as HEAD or
 abbreviations are refused.
@@ -129,14 +133,13 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if set["remote"] && (*remote == "" || strings.HasPrefix(*remote, "-")) {
 		return usageErr("--remote must be a remote name")
 	}
-	var ciRepo ci.Repo
-	var haveRepo bool
+	var fixedRepo *ci.Repo
 	if set["repo"] {
 		r, err := parseRepoFlag(*repoFlag)
 		if err != nil {
 			return usageErr("%v", err)
 		}
-		ciRepo, haveRepo = r, true
+		fixedRepo = &r
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -157,26 +160,32 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if remoteName == "" {
 		remoteName = "origin"
 	}
-	if !haveRepo {
-		ciRepo, err = ciRepoFor(ctx, repo, remoteName)
-		if err != nil {
-			return fail(err)
-		}
-	}
 	inActions := getenv("GITHUB_ACTIONS") == "true"
-	v := verifier{
-		o: verify.Options{
-			Repo:     repo,
-			Provider: verifyProvider(),
-			CIRepo:   ciRepo,
-			Remote:   remoteName,
-			Logger:   slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
+	o := verify.Options{
+		Repo:     repo,
+		Provider: verifyProvider(),
+		// The CI repository is named only when a fix commit is judged, so a
+		// remote whose URL names none (a path, file://) does not stop an
+		// ordinary push.
+		CIRepo: func(ctx context.Context) (ci.Repo, error) {
+			if fixedRepo != nil {
+				return *fixedRepo, nil
+			}
+			return ciRepoFor(ctx, repo, remoteName)
 		},
-		stdout: stdout, stderr: stderr, annotate: inActions,
+		Remote: remoteName,
+		Logger: slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
 	}
 
 	if *pre {
-		return v.prePush(ctx, stdin)
+		ok, err := verify.PrePush(ctx, o, hookRemote, stdin, stdout)
+		if err != nil {
+			return fail(err)
+		}
+		if !ok {
+			return exitError
+		}
+		return exitOK
 	}
 	if !set["head"] {
 		*head, err = defaultHead(ctx, repo, inActions)
@@ -184,58 +193,18 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return fail(err)
 		}
 	}
-	if v.check(ctx, verify.Request{Head: *head, Base: *base}) {
-		return exitOK
-	}
-	return exitError
-}
-
-// verifier runs the engine and prints each verdict.
-type verifier struct {
-	o              verify.Options
-	stdout, stderr io.Writer
-	annotate       bool
-}
-
-// check judges one request, prints the report or the error, and reports
-// whether the push passed.
-func (v verifier) check(ctx context.Context, req verify.Request) bool {
-	res, err := verify.Run(ctx, v.o, req)
+	res, err := verify.Run(ctx, o, verify.Request{Head: *head, Base: *base})
 	if err != nil {
-		_, _ = fmt.Fprintf(v.stderr, "regreen verify: could not verify: %v\n", err)
-		return false
+		return fail(err)
 	}
-	verify.Text(v.stdout, res)
-	if v.annotate {
-		verify.GitHubAnnotations(v.stdout, res)
+	verify.Text(stdout, res)
+	if inActions {
+		verify.GitHubAnnotations(stdout, res)
 	}
-	return res.OK
-}
-
-// prePush judges every pushed ref that is not a delete. The base is left
-// empty on purpose: the policy comes from the remote's default branch, never
-// from the ref's old remote tip, which the pusher wrote with an earlier push.
-// Every ref is judged, so one report names all the problems.
-func (v verifier) prePush(ctx context.Context, stdin io.Reader) int {
-	refs, err := verify.ParsePrePush(stdin)
-	if err != nil {
-		_, _ = fmt.Fprintf(v.stderr, "regreen verify: could not verify: read the pushed refs: %v\n", err)
+	if !res.OK {
 		return exitError
 	}
-	if _, err := v.o.Repo.RemoteURL(ctx, v.o.Remote); err != nil {
-		_, _ = fmt.Fprintf(v.stderr, "regreen verify: could not verify: remote %q is not configured: %v\n", v.o.Remote, err)
-		return exitError
-	}
-	code := exitOK
-	for _, ref := range refs {
-		if ref.Deletes() {
-			continue
-		}
-		if !v.check(ctx, verify.Request{Head: ref.LocalSHA}) {
-			code = exitError
-		}
-	}
-	return code
+	return exitOK
 }
 
 // parseRepoFlag parses host/owner/name.
