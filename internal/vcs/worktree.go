@@ -2,6 +2,7 @@ package vcs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -45,6 +46,12 @@ func within(dir, p string) bool {
 // tree (judged with symlinks resolved), so that the new tree is never
 // treated as part of the files being fixed. Missing parents are created
 // with mode 0700. No hook runs.
+//
+// git worktree add copies the sparse-checkout settings of the tree it runs
+// in, so in a sparse repository the new tree would start with skip-worktree
+// entries, which regreen can neither stage nor discard around. The new tree
+// is made a full checkout (MakeFullCheckout); if that fails, it is removed
+// again and the error returned.
 func (r *Repo) AddWorktree(ctx context.Context, path, commit string) (*Repo, error) {
 	if err := requireHex("commit", commit); err != nil {
 		return nil, err
@@ -75,7 +82,90 @@ func (r *Repo) AddWorktree(ctx context.Context, path, commit string) (*Repo, err
 	if _, err := r.git(ctx, args...); err != nil {
 		return nil, err
 	}
-	return r.At(target), nil
+	wt := r.At(target)
+	if err := wt.MakeFullCheckout(ctx); err != nil {
+		// The tree was created a moment ago and holds nobody's work.
+		if rerr := r.RemoveWorktree(context.WithoutCancel(ctx), target); rerr != nil {
+			return nil, errors.Join(err, fmt.Errorf("remove the new worktree again: %w", rerr))
+		}
+		return nil, err
+	}
+	return wt, nil
+}
+
+// MakeFullCheckout makes this linked worktree a full checkout, for this
+// worktree only: when sparse checkout is on here, it runs git sparse-checkout
+// disable in it, which writes core.sparseCheckout=false to this worktree's
+// own configuration (config.worktree) and checks every file out. It then
+// requires that no index entry is marked assume-unchanged or skip-worktree
+// (ErrIndexFlags otherwise).
+//
+// It never runs in the main working tree, and it refuses (changing nothing)
+// when sparse checkout is switched on in the shared configuration without
+// extensions.worktreeConfig: git would then turn that extension on in the
+// developer's .git/config, and there is no way to switch sparse checkout off
+// for one worktree without changing what the others see.
+func (r *Repo) MakeFullCheckout(ctx context.Context) error {
+	linked, err := r.isLinkedWorktree(ctx)
+	if err != nil {
+		return err
+	}
+	if !linked {
+		return fmt.Errorf("%s is not a linked worktree; regreen never changes the sparse checkout of the main working tree", r.dir)
+	}
+	sparse, err := r.configBool(ctx, "core.sparseCheckout")
+	if err != nil {
+		return err
+	}
+	if sparse {
+		perWorktree, err := r.configBool(ctx, "extensions.worktreeConfig")
+		if err != nil {
+			return err
+		}
+		if !perWorktree {
+			return fmt.Errorf("sparse checkout is switched on for every working tree of this repository " +
+				"(core.sparseCheckout in the shared configuration, without extensions.worktreeConfig), so regreen cannot " +
+				"make its worktree a full checkout without changing the developer's configuration; the developer can make " +
+				"the setting per worktree by running git sparse-checkout init (or set) in their checkout")
+		}
+		hooks, cleanup, err := noHooks()
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		if _, err := r.git(ctx, append(slices.Clone(hooks), "sparse-checkout", "disable")...); err != nil {
+			return fmt.Errorf("make the worktree %s a full checkout: %w", r.dir, err)
+		}
+		if still, err := r.configBool(ctx, "core.sparseCheckout"); err != nil {
+			return err
+		} else if still {
+			return fmt.Errorf("the worktree %s is still a sparse checkout after git sparse-checkout disable", r.dir)
+		}
+	}
+	flagged, err := r.IndexFlags(ctx)
+	if err != nil {
+		return fmt.Errorf("read the index flags of %s: %w", r.dir, err)
+	}
+	if flagged {
+		return fmt.Errorf("%w in the worktree %s, which should be a full checkout", ErrIndexFlags, r.dir)
+	}
+	return nil
+}
+
+// isLinkedWorktree reports whether r is a linked worktree: its git
+// directory is not the repository's common directory.
+func (r *Repo) isLinkedWorktree(ctx context.Context) (bool, error) {
+	out, err := r.git(ctx, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+	if err != nil {
+		return false, err
+	}
+	lines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n")
+	if len(lines) != 2 {
+		return false, fmt.Errorf("git rev-parse: unexpected output %q", out)
+	}
+	gitDir := filepath.Clean(filepath.FromSlash(strings.TrimRight(lines[0], "\r")))
+	common := filepath.Clean(filepath.FromSlash(strings.TrimRight(lines[1], "\r")))
+	return gitDir != common, nil
 }
 
 // CheckoutDetached moves HEAD and the working tree to commit, detached. It

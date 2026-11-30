@@ -13,6 +13,7 @@ import (
 
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/ci"
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/state"
+	"github.com/Tawfiq-alqaidy/regreen-ci/internal/vcs"
 )
 
 // maxEchoBytes bounds how much of a bad input an error message repeats.
@@ -327,13 +328,27 @@ func (s *Service) prepareWorktree(ctx context.Context, t target, branch, path, c
 	}
 	switch {
 	case head == commit:
-		return "", nil
 	case !clean:
 		return "The worktree " + path + " has uncommitted changes on another commit; " +
 			"commit, move or discard them, then call wait_for_ci again.", nil
+	default:
+		if err := work.CheckoutDetached(ctx, commit); err != nil {
+			return "", fmt.Errorf("check out %s in %s: %w", commit, path, err)
+		}
 	}
-	if err := work.CheckoutDetached(ctx, commit); err != nil {
-		return "", fmt.Errorf("check out %s in %s: %w", commit, path, err)
+	// A worktree found again may have been turned sparse since regreen made
+	// it (the agent can write its configuration); its skip-worktree entries
+	// would make every later tool fail. It is regreen's own tree, so it is
+	// made a full checkout again.
+	if err := work.MakeFullCheckout(ctx); err != nil {
+		if errors.Is(err, vcs.ErrIndexFlags) {
+			// Only the agent or a command can have set marks in regreen's
+			// own worktree (indexFlagsError), so clearing them is safe.
+			return "", fmt.Errorf("the worktree %s has index entries marked assume-unchanged or skip-worktree; clear the marks "+
+				"(git update-index --no-assume-unchanged <path>, git update-index --no-skip-worktree <path>) or report this "+
+				"to the developer, then call wait_for_ci again: %w", path, err)
+		}
+		return "", fmt.Errorf("make the worktree %s a full checkout: %w", path, err)
 	}
 	return "", nil
 }

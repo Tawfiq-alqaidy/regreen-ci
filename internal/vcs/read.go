@@ -132,6 +132,26 @@ func (r *Repo) configValue(ctx context.Context, key string) (string, bool, error
 	return strings.TrimRight(string(out), "\r\n"), true, nil
 }
 
+// configBool reads one boolean key as git interprets it; an unset key is
+// false.
+func (r *Repo) configBool(ctx context.Context, key string) (bool, error) {
+	out, err := r.git(ctx, "config", "--type=bool", "--get", "--", key)
+	if err != nil {
+		if exitCode(err) == 1 {
+			return false, nil
+		}
+		return false, err
+	}
+	switch v := strings.TrimRight(string(out), "\r\n"); v {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("git config: %s is %q, not a boolean", key, v)
+	}
+}
+
 // RemoteDefault returns the default branch of a remote and the commit it
 // points at, from `git ls-remote --symref`.
 func (r *Repo) RemoteDefault(ctx context.Context, remote string) (branch, commit string, err error) {
