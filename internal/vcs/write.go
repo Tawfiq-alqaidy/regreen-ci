@@ -187,6 +187,76 @@ func (r *Repo) RestoreClean(ctx context.Context) error {
 	return err
 }
 
+// SetAside moves every change in the working tree and index into a new
+// stash entry with message (git stash push --include-untracked), leaving
+// the tree clean at HEAD, and returns the stash commit. Ignored files are
+// neither stashed nor removed. When there is nothing to set aside, no entry
+// is made and it returns "". Unlike RestoreClean, nothing is lost: the
+// developer gets the changes back with git stash pop.
+//
+// Like RestoreClean, it refuses with ErrIndexFlags, changing nothing, when
+// an index entry is marked assume-unchanged or skip-worktree: git status
+// calls such a file clean whatever it holds, so git stash would leave it
+// out and could overwrite it.
+func (r *Repo) SetAside(ctx context.Context, message string) (string, error) {
+	if message == "" || strings.ContainsAny(message, "\r\n") {
+		return "", fmt.Errorf("stash message %q is empty or has a line break", message)
+	}
+	if err := r.refuseIndexFlags(ctx); err != nil {
+		return "", err
+	}
+	before, err := r.stashTip(ctx)
+	if err != nil {
+		return "", err
+	}
+	hooks, cleanup, err := noHooks()
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	// The message is a separate argument, so git never reads it as an
+	// option. The pathspec "." (the root: git runs there) is needed because
+	// of --literal-pathspecs: without one, git stash cleans the untracked
+	// files with the magic pathspec ":/", which a literal reading turns into
+	// a path that matches nothing, and they would stay behind.
+	args := append(slices.Clone(hooks), "stash", "push", "--quiet", "--include-untracked", "--message", message, "--", ".")
+	if _, err := r.git(ctx, args...); err != nil {
+		return "", err
+	}
+	after, err := r.stashTip(ctx)
+	if err != nil {
+		return "", err
+	}
+	if after == before {
+		return "", nil // nothing to set aside
+	}
+	clean, err := r.IsClean(ctx)
+	if err != nil {
+		return after, fmt.Errorf("check the tree after git stash: %w", err)
+	}
+	if !clean {
+		return after, fmt.Errorf("the tree still has changes after git stash; what was set aside is stash commit %s", after)
+	}
+	return after, nil
+}
+
+// stashTip returns the commit refs/stash points at, or "" when there is no
+// stash.
+func (r *Repo) stashTip(ctx context.Context) (string, error) {
+	out, err := r.git(ctx, "rev-parse", "--quiet", "--verify", "refs/stash")
+	if err != nil {
+		if exitCode(err) == 1 {
+			return "", nil
+		}
+		return "", err
+	}
+	hash := strings.TrimRight(string(out), "\r\n")
+	if err := requireHex("stash", hash); err != nil {
+		return "", fmt.Errorf("git rev-parse: %w", err)
+	}
+	return hash, nil
+}
+
 // RemoteBranchesAt lists the remote-tracking branches of remote whose tip is
 // commit, without the refs/remotes/<remote>/ prefix and without HEAD,
 // sorted.

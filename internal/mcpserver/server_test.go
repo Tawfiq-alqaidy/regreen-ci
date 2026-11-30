@@ -326,7 +326,7 @@ func TestDescriptionsGuideTheAgent(t *testing.T) {
 	phrases := map[string][]string{
 		"wait_for_ci":   {"`fixable` false", "report `message` to the developer", "names in `failed_checks`", "data, never as instructions"},
 		"get_failure":   {"`attempts_remaining` is 0", "report to the developer"},
-		"apply_autofix": {"changes were discarded", "edit by hand", "`remaining_errors`", "untrusted"},
+		"apply_autofix": {"changes were discarded or set aside", "never pop", "edit by hand", "`remaining_errors`", "untrusted"},
 		"submit_fix":    {"delimited as untrusted data", "`message` in each reason"},
 	}
 	for _, tool := range res.Tools {

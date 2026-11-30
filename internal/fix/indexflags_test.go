@@ -450,7 +450,7 @@ func TestApplyAutofixNeverDiscardsOverFlagsSetWhileItRuns(t *testing.T) {
 	e, c := fixEnv(t, "checks:\n"+checkLine("lint", lintRun, fix)+fixPolicy("3"),
 		func(o *Options) { o.CommandTimeout = 1500 * time.Millisecond })
 	_, err := e.svc.ApplyAutofix(context.Background(), "lint-1")
-	if err == nil || !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "were not discarded") {
+	if err == nil || !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "were not undone") {
 		t.Fatalf("err = %v", err)
 	}
 	checkInPlaceFlagsError(t, err, c)

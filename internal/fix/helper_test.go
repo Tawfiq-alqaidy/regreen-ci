@@ -146,6 +146,17 @@ func runHelper(mode string, args []string) int {
 			return 1
 		}
 		return 0
+	case "write-many":
+		// args: file, content, file, content, ... Writes each file, creating
+		// its directory. Plays a command and a developer writing at once.
+		for i := 0; i+1 < len(args); i += 2 {
+			_ = os.MkdirAll(filepath.Dir(args[i]), 0o750)                           //nolint:gosec // G703: test helper
+			if err := os.WriteFile(args[i], []byte(args[i+1]), 0o600); err != nil { //nolint:gosec // G703: test helper
+				fmt.Println(err)
+				return 1
+			}
+		}
+		return 0
 	case "write-and-sleep":
 		// args: file, content. Writes the file, then hangs.
 		_ = os.WriteFile(args[0], []byte(args[1]), 0o600) //nolint:gosec // G703: test helper

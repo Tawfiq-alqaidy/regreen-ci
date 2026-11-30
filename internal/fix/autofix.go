@@ -113,8 +113,8 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 			fc.commit, formatReasons(reasons))
 	}
 
-	// From here on the workdir was clean, so discarding every change only
-	// throws away what the commands did.
+	// From here on the workdir was clean, so every change is the commands'
+	// (or, in the developer's checkout, made while they ran; see discard).
 	s.progress(ctx, "running the fix command of check "+strconv.Quote(check.Name))
 	fixRes, err := s.runCommand(ctx, work.Dir(), check.Fix)
 	if err != nil {
@@ -176,13 +176,14 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 		return AutofixResult{}, s.discarded(ctx, fc, err)
 	}
 	if len(reasons) > 0 {
-		if err := s.discard(ctx, fc); err != nil {
-			return AutofixResult{}, fmt.Errorf("the fix command's changes break the policy:\n%s\nand could not be discarded: %w",
+		note, err := s.discard(ctx, fc)
+		if err != nil {
+			return AutofixResult{}, fmt.Errorf("the fix command's changes break the policy:\n%s\nand could not be undone: %w",
 				formatReasons(reasons), err)
 		}
 		res.Status = autofixUnchanged
-		res.Message = fmt.Sprintf("The fix command's changes break the policy and were discarded:\n%s\nThis does not count as an attempt. "+
-			"Next: edit the files inside the workdir %s yourself, then call submit_fix.", formatReasons(reasons), res.Workdir)
+		res.Message = fmt.Sprintf("The fix command's changes break the policy:\n%s\nThe changes %s. This does not count as an attempt. "+
+			"Next: edit the files inside the workdir %s yourself, then call submit_fix.", formatReasons(reasons), note, res.Workdir)
 		return res, nil
 	}
 	hash, err := work.Commit(ctx, tree, vcs.CommitOptions{Message: autofixMessage(check.Name, failureID)})
@@ -215,33 +216,63 @@ func findCheck(cfg *config.Repo, name string) (config.Check, bool) {
 	return config.Check{}, false
 }
 
-// discard throws away every change in a workdir that was clean before the
-// commands ran. It runs even when ctx has ended, since leaving a command's
-// half-done changes behind would mix them into the agent's edits. It returns
-// an error when nothing was discarded: vcs refuses to discard while an index
-// entry is marked assume-unchanged or skip-worktree, since reset --hard
-// would overwrite that file.
-func (s *Service) discard(ctx context.Context, fc *fixContext) error {
+// discard undoes every change in a workdir that was clean before the
+// commands ran, and says in a sentence what became of the changes. It runs
+// even when ctx has ended, since leaving a command's half-done changes
+// behind would mix them into the agent's edits. It returns an error when
+// nothing was undone: vcs refuses while an index entry is marked
+// assume-unchanged or skip-worktree.
+//
+// How depends on whose directory it is:
+//   - in_place: the workdir is the developer's own checkout, and the
+//     commands can run for minutes; anything the developer or their editor
+//     changed or created meanwhile is mixed in. Nothing is deleted there:
+//     the changes are set aside in a git stash entry the developer can pop.
+//     If that fails, nothing is undone.
+//   - worktree: regreen's own worktree holds nobody else's work, so the
+//     changes are thrown away (RestoreClean).
+func (s *Service) discard(ctx context.Context, fc *fixContext) (string, error) {
 	work := fc.work
-	err := work.RestoreClean(context.WithoutCancel(ctx))
-	if err == nil {
-		return nil
+	ctx2 := context.WithoutCancel(ctx)
+	var (
+		note string
+		err  error
+	)
+	if fc.claim.Mode == modeInPlace {
+		message := fmt.Sprintf("regreen: changes set aside after apply_autofix for failure %s on %s", fc.failure.ID, short(fc.commit))
+		var hash string
+		hash, err = work.SetAside(ctx2, message)
+		switch {
+		case err != nil:
+		case hash == "":
+			note = "there was nothing to set aside"
+		default:
+			note = fmt.Sprintf("were set aside, not deleted, in a git stash entry of the developer's checkout named %q (stash commit %s); "+
+				"tell the developer they can get them back with git stash pop. Do not pop it yourself", message, hash)
+		}
+	} else {
+		err = work.RestoreClean(ctx2)
+		note = "were discarded"
 	}
-	s.log.WarnContext(ctx, "could not discard the fix command's changes",
+	if err == nil {
+		return note, nil
+	}
+	s.log.WarnContext(ctx, "could not undo the fix command's changes",
 		slog.String("workdir", work.Dir()), slog.String("error", strconv.Quote(err.Error())))
 	if errors.Is(err, vcs.ErrIndexFlags) {
-		return indexFlagsError(fc, err)
+		return "", indexFlagsError(fc, err)
 	}
-	return fmt.Errorf("discard the fix command's changes: %w", err)
+	return "", fmt.Errorf("undo the fix command's changes: %w", err)
 }
 
-// discarded discards the commands' changes and returns cause, saying
-// whether they were discarded.
+// discarded undoes the commands' changes and returns cause, saying what
+// became of them.
 func (s *Service) discarded(ctx context.Context, fc *fixContext, cause error) error {
-	if err := s.discard(ctx, fc); err != nil {
-		return fmt.Errorf("%w; the fix command's changes were not discarded and are still in the workdir: %w", cause, err)
+	note, err := s.discard(ctx, fc)
+	if err != nil {
+		return fmt.Errorf("%w; the fix command's changes were not undone and are still in the workdir: %w", cause, err)
 	}
-	return fmt.Errorf("%w; the fix command's changes were discarded", cause)
+	return fmt.Errorf("%w; the fix command's changes %s", cause, note)
 }
 
 // judge applies the full policy to the cumulative diff from the failing

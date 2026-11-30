@@ -2,6 +2,8 @@ package fix
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -163,8 +165,8 @@ func TestApplyAutofixRefusesADirtyWorkdir(t *testing.T) {
 	}
 }
 
-// A fix command whose changes break the policy has them discarded; that is
-// not an attempt.
+// A fix command whose changes break the policy has them undone (in the
+// developer's checkout: set aside in a stash entry); that is not an attempt.
 func TestApplyAutofixDiscardsChangesThatBreakThePolicy(t *testing.T) {
 	t.Parallel()
 	config := "checks:\n" + checkLine("lint", lintRun, markedHelperCommand("write", "secrets/key", "x\n")) + fixPolicy("3")
@@ -174,7 +176,7 @@ func TestApplyAutofixDiscardsChangesThatBreakThePolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if res.Status != "unchanged" || res.Commit != "" || !strings.Contains(res.Message, policy.RuleProtectedFile) ||
-		!strings.Contains(res.Message, "discarded") {
+		!strings.Contains(res.Message, "set aside") {
 		t.Fatalf("result %+v", res)
 	}
 	if e.tr.Git("rev-parse", "HEAD") != c || e.tr.Git("status", "--porcelain") != "" {
@@ -231,5 +233,73 @@ func TestApplyAutofixDiscardsAnOversizedDiff(t *testing.T) {
 	}
 	if e.tr.Git("rev-parse", "HEAD") != c || e.tr.Git("status", "--porcelain") != "" {
 		t.Fatal("the changes were kept")
+	}
+}
+
+// In the developer's own checkout (in_place), changes of a fix command that
+// break the policy are set aside in a stash entry, not deleted: a file the
+// developer created while the command ran comes back with them.
+func TestApplyAutofixSetsAsideInPlace(t *testing.T) {
+	t.Parallel()
+	fixCmd := markedHelperCommand("write-many", "secrets/key", "x", "notes/developer.txt", "the developer's note")
+	config := "checks:\n" + checkLine("lint", lintRun, fixCmd) + fixPolicy("3")
+	e, c := fixEnv(t, config)
+	tr := e.tr
+	res, err := e.svc.ApplyAutofix(context.Background(), "lint-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "unchanged" || !strings.Contains(res.Message, policy.RuleProtectedFile) ||
+		!strings.Contains(res.Message, "git stash pop") || !strings.Contains(res.Message, "stash") {
+		t.Fatalf("result %+v", res)
+	}
+	if tr.Git("rev-parse", "HEAD") != c || tr.Git("status", "--porcelain", "-uall") != "" {
+		t.Fatal("the tree is not clean at the failing commit")
+	}
+	list := tr.Git("stash", "list")
+	_, entry, ok := strings.Cut(list, "On feature: ")
+	if strings.Count(list, "\n") != 0 || !ok || !strings.HasPrefix(entry, "regreen") || !strings.Contains(res.Message, entry) {
+		t.Fatalf("stash list %q, message %q", list, res.Message)
+	}
+	tr.Git("stash", "pop", "-q")
+	for rel, want := range map[string]string{"secrets/key": "x", "notes/developer.txt": "the developer's note"} {
+		if b, _ := os.ReadFile(filepath.Join(tr.Dir, filepath.FromSlash(rel))); string(b) != want { //nolint:gosec // G304: the test's own checkout
+			t.Errorf("%s after git stash pop = %q, want %q", rel, b, want)
+		}
+	}
+}
+
+// In a regreen worktree the same changes are discarded as before; nothing
+// is added to the repository's stash list.
+func TestApplyAutofixDiscardsInAWorktree(t *testing.T) {
+	t.Parallel()
+	fixCmd := markedHelperCommand("write-many", "secrets/key", "x", "notes/other.txt", "o")
+	tr := newTestRepo(t, "checks:\n"+checkLine("lint", lintRun, fixCmd)+fixPolicy("3"))
+	tr.Git("checkout", "-q", "-b", "feature")
+	tr.Write("src/a.go", brokenA)
+	c := tr.Commit("feat: break the build")
+	tr.Git("push", "-q", "-u", "origin", "feature")
+	tr.Write("README.md", "the developer's own work\n")
+	e := newTestEnv(t, tr)
+	e.prov.fail(c, []ci.FailedStep{failedStep("lint-1", "lint", "Run lint")}, lintLog)
+	wait, err := e.svc.WaitForCI(context.Background(), c)
+	if err != nil || !wait.Fixable || sameDir(t, wait.Workdir, tr.Dir) {
+		t.Fatalf("wait %+v, %v", wait, err)
+	}
+	res, err := e.svc.ApplyAutofix(context.Background(), "lint-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "unchanged" || !strings.Contains(res.Message, "discarded") || strings.Contains(res.Message, "stash") {
+		t.Fatalf("result %+v", res)
+	}
+	if s := runGit(t, wait.Workdir, "status", "--porcelain", "-uall"); s != "" {
+		t.Fatalf("worktree status %q", s)
+	}
+	if list := tr.Git("stash", "list"); list != "" {
+		t.Fatalf("stash list %q", list)
+	}
+	if b, _ := os.ReadFile(filepath.Join(tr.Dir, "README.md")); string(b) != "the developer's own work\n" {
+		t.Fatalf("README.md = %q", b)
 	}
 }
