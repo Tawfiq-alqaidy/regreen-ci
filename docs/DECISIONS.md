@@ -406,7 +406,7 @@ Each entry records what was decided, the alternatives, and why. Newest entries g
 ## D51. Where the agent edits: the checkout or a worktree, and which branch
 
 - **Date:** 2026-11-24 (M3; assumptions A3 and A10)
-- **Decision:** The remote is the upstream remote of the current branch, else `origin`. On a failure, the branch to push to is the current branch's upstream if it points at the failing commit, else the only remote-tracking branch of that remote that does; none or several make the failure unfixable, with a message saying which. The workdir is the developer's own checkout (`in_place`) only when its HEAD is the failing commit, it is on a branch whose upstream is that remote branch, and it has no changes at all. Otherwise it is a linked worktree at `<state dir>/worktrees/<sha256(repo)[:16]>/<sha256(branch)[:16]>`, created detached at the failing commit with no hook running. A worktree left over from an earlier failure is reused when it is clean (moved to the new commit) and refused when it holds changes on another commit. All three fix tools and `wait_for_ci` return `workdir`, which the brief's output lists do not have.
+- **Decision:** The remote is the upstream remote of the current branch, else `origin`. On a failure, the branch to push to is the current branch's upstream if it points at the failing commit, else the only remote-tracking branch of that remote that does; none or several make the failure unfixable, with a message saying which. The workdir is the developer's own checkout (`in_place`) only when its HEAD is the failing commit, it is on a branch whose upstream is that remote branch, it has no changes at all, and no index entry is marked assume-unchanged or skip-worktree (D70). Otherwise it is a linked worktree at `<state dir>/worktrees/<sha256(repo)[:16]>/<sha256(branch)[:16]>`, created detached at the failing commit with no hook running. A worktree left over from an earlier failure is reused when it is clean (moved to the new commit) and refused when it holds changes on another commit. All three fix tools and `wait_for_ci` return `workdir`, which the brief's output lists do not have.
 - **Alternatives:** Always use a worktree; stash the developer's changes; let the agent name the directory.
 - **Why:** The brief asks that a dirty checkout or another branch never be disturbed. Using the checkout when it is clean and on the right commit means the developer sees the fix where they work. A worktree is useless if the agent is not told where it is, hence `workdir`. Hashed path names keep branch names, which are untrusted, out of the file system.
 - **Cost if wrong:** Branch discovery reads the local remote-tracking refs, so a commit pushed from another machine is "not the tip of a pushed branch" until the developer fetches. `in_place` needs an upstream to be configured; a branch without one falls back to a worktree.
@@ -435,7 +435,7 @@ Each entry records what was decided, the alternatives, and why. Newest entries g
 - **Why:** D30 and D40: the log is the one input that can widen what the agent may touch. After the first push, the logs come from commits the agent shaped; the root's logs do not.
 - **Cost if wrong:** A second attempt that has to touch a file only its own failure names is rejected (`edit_scope`) and must be handled by a person.
 
-## D55. Only regreen commits may sit above the failing commit (superseded in part by D68)
+## D55. Only regreen commits may sit above the failing commit (replaced by D68)
 
 - **Date:** 2026-11-24 (M3; assumption A8)
 - **Decision:** The plan required every commit between the failing commit and the workdir HEAD to carry a `Regreen-Fix` trailer; otherwise `submit_fix` rejects with `unexpected_commits` (counted), and the other tools return an error. An agent that runs `git commit` itself is told to move HEAD back with `git reset --soft` and to call `submit_fix`.
@@ -449,7 +449,7 @@ Each entry records what was decided, the alternatives, and why. Newest entries g
 - **Decision:** The state lives in `$REGREEN_STATE_DIR`, else `$XDG_STATE_HOME/regreen`, else `~/.local/state/regreen` on Linux, else `os.UserConfigDir()/regreen` (macOS `~/Library/Application Support/regreen`, Windows `%AppData%\regreen`). `state.Open` creates it with mode 0700 and refuses a directory inside a git working tree. The file `state.json` holds `{"version": 1, "repos": {"host/owner/name": {"claims": {...}, "rejections": {...}}}}`. A claim records the remote, branch, workdir and mode for a failing commit and expires after 30 days; a timestamp more than a day in the future counts as forged. Writes go to a temporary file and are renamed into place. A file that is larger than 4 MiB, does not parse, or has another version is moved aside as `state.json.corrupt-<unix time>` and treated as empty. The store is safe for concurrent use in one process; there is no lock between processes. Worktrees live under `<state dir>/worktrees`.
 - **Alternatives:** A database file; a lock file; storing state in the repository's `.git` directory.
 - **Why:** The brief puts state in the user's state directory. The file is not a security control (the agent can delete it), so it is built to degrade, never to block a tool. A workdir read from it is checked against the only places regreen ever puts one.
-- **Cost if wrong:** Two servers for the same repository can lose each other's updates. Damaged files accumulate, and two in the same second share a name. A relative `REGREEN_STATE_DIR` is resolved against the server's working directory. Deleting the state directory while a server runs makes its tool calls fail until the server restarts, because the store creates the directory only when it opens (found by the end-to-end tests; it fails closed).
+- **Cost if wrong:** Two servers for the same repository can lose each other's updates. Damaged files accumulate, and two in the same second share a name. A relative `REGREEN_STATE_DIR` is resolved against the server's working directory. A state directory deleted while a server runs is created again (mode 0700, with the same outside-the-repository check) before the next write; until the end-to-end tests found it, the store created the directory only when it opened, and every write failed until a restart.
 
 ## D57. Untrusted text is wrapped in markers with a random id
 
@@ -483,13 +483,13 @@ Each entry records what was decided, the alternatives, and why. Newest entries g
 - **Why:** The tests need them to run git against an empty configuration. The server's environment is set by the developer's MCP client configuration, not by the agent.
 - **Cost if wrong:** A hostile environment could point git at another global configuration.
 
-## D61. The repository's own `core.sshCommand` and credential helper stay in force
+## D61. The repository's own hooks, push URL, ssh command, credential helper and filters stay in force
 
 - **Date:** 2026-11-30 (M3, ruling in review)
-- **Decision:** `fetch`, `ls-remote` and `push` honor `core.sshCommand`, `credential.helper` and the other settings from `.git/config` that decide how git reaches the remote. Clean filters can also run during `git status`. Git children inherit `GH_TOKEN` and `GITHUB_TOKEN`; only check commands lose them (D50).
-- **Alternatives:** Override every such setting on the command line.
-- **Why:** These settings are how the developer authenticates. The agent can already run commands on this machine, so the local protections are early catches, not a boundary; CI verify plus branch protection is the guarantee (M4). The token stays for git because a developer whose credential helper is `gh` needs it.
-- **Cost if wrong:** An agent that writes `.git/config` can make regreen run a program of its choosing when regreen talks to the remote. That is no more than the agent can do directly.
+- **Decision:** regreen's git calls honor what `.git/config` and `.git/hooks` say about reaching the remote and transforming files: the `pre-push` hook (run by `Push` on purpose), `remote.<name>.pushurl`, `core.sshCommand`, `credential.helper`, and clean and smudge filters (run by `git status`, `git add` and checkouts). These run inside regreen's own git calls, with regreen's environment. Git children inherit `GH_TOKEN` and `GITHUB_TOKEN`; only check commands lose them (D50).
+- **Alternatives:** Override every such setting on the command line; run git with an empty repository configuration.
+- **Why:** These settings are how the developer authenticates and how a project's hooks work. Both `.git/config` and `.git/hooks` are writable by the agent, and the agent can already run commands on this machine, so overriding them would not create a boundary: the local protections are early catches, and CI verify plus branch protection is the guarantee (M4). The pinned settings (D70) make git report the truth about objects, diffs and the index; they are not a security boundary. The token stays for git because a developer whose credential helper is `gh` needs it.
+- **Cost if wrong:** An agent that writes `.git/config` or a hook can make regreen run a program of its choosing, with the token in its environment, when regreen calls git, and can send a push elsewhere through `pushurl`. That is no more than the agent can do directly.
 
 ## D62. An empty `Regreen-Fix` trailer still counts
 
@@ -555,13 +555,13 @@ Each entry records what was decided, the alternatives, and why. Newest entries g
 - **Why:** Each one closes a way for the agent's own files or commits to be pushed without judgment, or for a lost reply to cost an attempt.
 - **Cost if wrong:** After a server restart, an unpushed attempt is judged again (the checks run again). A flaky check that failed is not retried for identical work.
 
-## D70. Git reads the real objects and the real files: no replace refs, grafts, caches or index tricks
+## D70. Git reads the real objects and the real files; regreen never changes index flag bits
 
-- **Date:** 2026-11-30 (M3, ruling in review)
-- **Decision:** Every git child runs with `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE` set to the null device, and with `core.useReplaceRefs=false` pinned on the command line (a repository value of `true` would turn replace refs back on). The caches git does not check against the objects are switched off (`core.commitGraph`, `core.multiPackIndex`, `pack.useBitmaps`), and so are the settings that let `git add` miss changes (`core.ignoreStat`, `core.untrackedCache`, `core.fsmonitor`). `StageAll` clears the assume-unchanged and skip-worktree bits of the index first, so the staged tree is the files on disk; a skip-worktree file that is absent (a sparse checkout) is an error rather than a deletion. `Chain` fails closed when the walk ends at a shallow boundary while every commit is still in the chain.
-- **Alternatives:** Trust the repository's view of history.
-- **Why:** `refs/replace/*`, `.git/info/grafts`, `.git/shallow`, the caches and the index bits are all writable by the agent. They can make `log` and `diff` report other parents or other contents than the objects a push sends, or make `git add` stage something other than the files the checks ran on. Judging a fake view and pushing the real one would defeat the policy.
-- **Cost if wrong:** A developer who relies on replace refs sees different history inside regreen.
+- **Date:** 2026-11-30 (M3, rulings in review)
+- **Decision:** Every git child runs with `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE` set to the null device, and with `core.useReplaceRefs=false` pinned on the command line (a repository value of `true` would turn replace refs back on). The caches git does not check against the objects are switched off (`core.commitGraph`, `core.multiPackIndex`, `pack.useBitmaps`), and so are the settings that let `git add` miss changes (`core.ignoreStat`, `core.untrackedCache`, `core.fsmonitor`). `Chain` fails closed when the walk ends at a shallow boundary while every commit is still in the chain. regreen never changes the assume-unchanged or skip-worktree bits of an index entry. `vcs.IndexFlags` detects them. A checkout with such an entry is not clean, so the fix happens in a worktree. In a workdir, `StageAll` and `RestoreClean` refuse with `ErrIndexFlags` without changing anything, and `submit_fix` and `apply_autofix` return that as a tool error (not a rejection, not counted), telling the agent how to clear the marks or to report to the developer.
+- **Alternatives:** Trust the repository's view of history. For the index bits: ignore them (the first version; the committed tree could then differ from the files the checks ran on), or clear them before staging (done in fix round 3 and reversed in round 4: developers set these bits to keep local overrides, such as local config or credentials, out of commits, so clearing them staged and pushed those overrides, or let the discard overwrite them).
+- **Why:** `refs/replace/*`, `.git/info/grafts`, `.git/shallow` and the caches are writable by the agent and can make `log` and `diff` report other parents or other contents than the objects a push sends; judging a fake view and pushing the real one would defeat the policy. With a flagged entry, `git add` keeps the blob the index holds whatever the file on disk says, and `git reset --hard` overwrites the file; neither staging nor discarding can be done truthfully or safely, and a developer's local override must never be pushed or lost. Refusing is the only choice that changes nothing.
+- **Cost if wrong:** A developer who relies on replace refs sees different history inside regreen. A workdir with flagged entries (only possible in a regreen worktree if something set them there) cannot be fixed until the marks are cleared by hand.
 
 ## D71. The stdout guard is tested with a real server process
 
@@ -578,3 +578,20 @@ Each entry records what was decided, the alternatives, and why. Newest entries g
 - **Alternatives:** The plan's version, which did this only for `get_failure`; protocol-level errors.
 - **Why:** The brief's "clearly delimited as data" applies to all log-derived text, and a check's output is as untrusted as a log. A protocol error is invisible to the model; a tool error result lets it read what went wrong.
 - **Cost if wrong:** Slightly longer outputs and descriptions.
+
+## D73. Nothing is pushed without a fresh judgement of the exact commit
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** Right before every push, `submit_fix` walks from the exact commit it is about to push down to the failing commit, with its own new reading of git, and applies the full policy to each commit's cumulative diff and to that commit's tree. This includes the retry of an attempt this process committed but could not push: that shortcut only skips running the checks again. A failure at this point is a counted rejection; the attempt stays committed and unpushed, and the agent is told to stop.
+- **Alternatives:** Push an attempt commit this process made without judging it again (the first version of the retry).
+- **Why:** In review, a repository setting turned replace refs back on between the judgement and the retry, and the push sent a commit the policy had never seen. Judging the exact hash in the same call as the push closes that gap whatever changed in between.
+- **Cost if wrong:** A retry costs one more diff and policy evaluation.
+
+## D74. The state store creates its directory again before a write
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** When the state directory no longer exists at write time, the store creates it again with mode 0700, after the same "not inside a git working tree" check `Open` makes; inside a working tree the write is refused and nothing is created.
+- **Alternatives:** Create it only in `Open` (the first version: every write failed until the server restarted).
+- **Why:** The agent, or a developer cleaning up, can delete the directory. Failing closed was safe but left the agent stuck. The check keeps a recreated directory out of a repository, as `Open` does.
+- **Cost if wrong:** None known.
+

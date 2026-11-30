@@ -64,7 +64,7 @@ Progress messages ("running check \"lint\" (1 of 2)") are sent as MCP progress n
 
 The agent's loop is: push, `wait_for_ci`; on a failure `get_failure` for each failed check, then `apply_autofix`; edit files if errors remain; `submit_fix`; then `wait_for_ci` again on the pushed commit. Each tool's description, which the agent reads, says what to call next, and every result has a `message` saying the same thing.
 
-The agent must make all edits inside the `workdir` that `wait_for_ci` returns. That is your own checkout when it is clean and on the failing commit, and otherwise a separate git worktree under regreen's state directory, so your uncommitted work and your current branch are never touched. The agent must not run `git commit` or `git push` itself: a commit of its own is rejected (`unexpected_commits`), and `submit_fix` is the only path to a push.
+The agent must make all edits inside the `workdir` that `wait_for_ci` returns. That is your own checkout when it is clean, on the failing commit and has no file marked assume-unchanged or skip-worktree (regreen never touches those marks or the local overrides they protect), and otherwise a separate git worktree under regreen's state directory, so your uncommitted work and your current branch are never touched. The agent must not run `git commit` or `git push` itself: a commit of its own is rejected (`unexpected_commits`), and `submit_fix` is the only path to a push.
 
 Text copied from CI (log lines, job, step and workflow names) and the output of the project's checks are untrusted: anyone who can make a CI step print something writes them. regreen never runs that text, returns it inside markers with a random id, and every output carries a `notice` saying which fields are data. That marks the text; it cannot make an agent ignore what it says, and whatever the agent does next still goes through the same rules.
 
@@ -192,7 +192,7 @@ When a tool cannot do its job (a git or network error, a push the remote refused
 
 ## Where regreen keeps things
 
-The state directory is `$REGREEN_STATE_DIR` if set, else `$XDG_STATE_HOME/regreen`, else `~/.local/state/regreen` on Linux, else `~/Library/Application Support/regreen` on macOS and `%AppData%\regreen` on Windows. It holds `state.json` (claimed commits and a count of rejected submissions) and `worktrees/`. It never holds a token. Deleting it does not reset the attempts already pushed, which are counted from the commit trailers; restart the server after deleting the whole directory.
+The state directory is `$REGREEN_STATE_DIR` if set, else `$XDG_STATE_HOME/regreen`, else `~/.local/state/regreen` on Linux, else `~/Library/Application Support/regreen` on macOS and `%AppData%\regreen` on Windows. It holds `state.json` (claimed commits and a count of rejected submissions) and `worktrees/`. It never holds a token. Deleting it does not reset the attempts already pushed, which are counted from the commit trailers; a deleted directory is created again on the next write.
 
 Diagnostics go to the server's stderr, which most clients write to their own log file. Stdout carries only the protocol.
 
@@ -203,4 +203,4 @@ Diagnostics go to the server's stderr, which most clients write to their own log
 - regreen finds the branch from your local remote-tracking refs. If CI failed on a commit pushed from somewhere else, run `git fetch` first.
 - Only GitHub Actions on github.com.
 - The check commands run in the workdir with your user's rights, as they would in CI.
-- Windows support is written and tested in CI, but has not run on a real Windows machine yet.
+- Windows: the Windows command runner and a Windows job in the project's CI exist, but nothing has run on Windows yet; the first CI run will show it. Processes a check command leaves running after it exits are not killed on Windows.
