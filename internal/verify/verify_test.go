@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/Tawfiq-alqaidy/regreen-ci/internal/ci"
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/judge"
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/policy"
 )
@@ -141,6 +143,8 @@ func TestAttemptsAreCountedNotRead(t *testing.T) {
 		tr.Write("src/a.go", "package src\n\nfunc A() { _ = "+string(rune('1'+i))+" }\n")
 		// Every trailer claims attempt 1: only the count may decide.
 		attempts = append(attempts, tr.Attempt("f1", 1))
+		// Each attempt was pushed and failed CI before the next.
+		e.prov.fail(attempts[i])
 	}
 	res := e.mustRun(attempts[2])
 	if res.OK {
@@ -175,6 +179,7 @@ func TestCommitThatIsAutofixAndAttemptCountsAsAttempt(t *testing.T) {
 	e.prov.fail(root)
 	tr.Write("src/a.go", "package src\n\nfunc A() { _ = 1 }\n")
 	both := tr.Commit("x\n\nRegreen-Fix: f1\nRegreen-Autofix: lint\nRegreen-Attempt: 1\n")
+	e.prov.fail(both)
 	tr.Write("src/a.go", "package src\n\nfunc A() { _ = 2 }\n")
 	next := tr.Attempt("f1", 1)
 	res := e.mustRun(next)
@@ -197,7 +202,7 @@ func TestSecondAttemptIsJudgedAgainstTheFirst(t *testing.T) {
 		body += "var _ = 1\n"
 	}
 	tr.Write("src/a.go", body)
-	tr.Attempt("f1", 1)
+	e.prov.fail(tr.Attempt("f1", 1)) // the first attempt failed CI
 	for range 150 {
 		body += "var _ = 2\n"
 	}
@@ -327,18 +332,91 @@ func TestProviderErrorsAreErrors(t *testing.T) {
 	}
 }
 
-func TestEditScopeAnyNeedsNoProvider(t *testing.T) {
+func TestEditScopeAnyStillNeedsAFailedRoot(t *testing.T) {
 	t.Parallel()
 	tr := newTestRepo(t, testConfig+"  edit_scope: any\n")
-	tr.Failing("feature")
+	root := tr.Failing("feature")
 	tr.Write("README.md", "changed\n")
 	fix := tr.Attempt("f1", 1)
 	e := newTestEnv(tr)
+	e.prov.fail(root)
 	if res := e.mustRun(fix); !res.OK {
 		t.Fatalf("result = %+v, want OK", res)
 	}
-	if e.factoryN != 0 {
-		t.Errorf("provider factory called %d times, want 0", e.factoryN)
+	// The status is asked; no failure log is read for the edit scope.
+	if e.factoryN != 1 || e.prov.StatusCalls(root) != 1 || e.prov.logCalls != 0 {
+		t.Errorf("factory %d, status calls %d, log calls %d", e.factoryN, e.prov.StatusCalls(root), e.prov.logCalls)
+	}
+}
+
+func TestFixOnACommitThatDidNotFailIsRejected(t *testing.T) {
+	t.Parallel()
+	for _, scope := range []string{"", "  edit_scope: any\n"} {
+		for _, st := range []ci.Status{ci.StatusSuccess, ci.StatusPending, ci.StatusNoRuns} {
+			tr := newTestRepo(t, testConfig+scope)
+			root := tr.Failing("feature")
+			tr.Write("src/a.go", "package src\n\nfunc A() { _ = 1 }\n")
+			fix := tr.Attempt("f1", 1)
+			e := newTestEnv(tr)
+			e.prov.setStatus(root, ci.CommitStatus{Status: st, Commit: root})
+			res := e.mustRun(fix)
+			v := verdict(t, res, fix)
+			if res.OK || !slices.Equal(rules(v.Reasons), []string{RuleNotAFailure}) || v.Against != root {
+				t.Errorf("scope %q, status %s: result = %+v", scope, st, res)
+			}
+			if e.prov.logCalls != 0 {
+				t.Errorf("scope %q, status %s: %d log calls", scope, st, e.prov.logCalls)
+			}
+		}
+	}
+}
+
+func TestStackedAttemptsWithoutFailedCIAreRejected(t *testing.T) {
+	t.Parallel()
+	// Three attempts of 180 lines each under a 200 limit: only the first
+	// is built on a commit whose CI failed.
+	tr := newTestRepo(t, strings.Replace(testConfig, "max_attempts: 2", "max_attempts: 3", 1))
+	root := tr.Failing("feature")
+	e := newTestEnv(tr)
+	e.prov.fail(root)
+	body := "package src\n\nfunc A() {}\n"
+	var attempts []string
+	for i := range 3 {
+		for range 180 {
+			body += "var _ = " + string(rune('1'+i)) + "\n"
+		}
+		tr.Write("src/a.go", body)
+		attempts = append(attempts, tr.Attempt("f1", i+1))
+	}
+	e.prov.setStatus(attempts[0], ci.CommitStatus{Status: ci.StatusPending, Commit: attempts[0]})
+	e.prov.setStatus(attempts[1], ci.CommitStatus{Status: ci.StatusNoRuns, Commit: attempts[1]})
+	res := e.mustRun(attempts[2])
+	if res.OK {
+		t.Fatalf("result = %+v, want a rejection", res)
+	}
+	if got := verdict(t, res, attempts[0]).Reasons; len(got) != 0 {
+		t.Errorf("first attempt reasons = %+v", got)
+	}
+	for _, c := range attempts[1:] {
+		if got := rules(verdict(t, res, c).Reasons); !slices.Equal(got, []string{RuleNotAFailure}) {
+			t.Errorf("rules of %s = %v, want %s", c, got, RuleNotAFailure)
+		}
+	}
+}
+
+func TestProviderAnsweringForAnotherCommitIsAnError(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, testConfig)
+	root := tr.Failing("feature")
+	tr.Write("src/a.go", "package src\n\nfunc A() { _ = 1 }\n")
+	fix := tr.Attempt("f1", 1)
+	e := newTestEnv(tr)
+	e.prov.fail(root)
+	st := e.prov.statuses[root]
+	st.Commit = fix
+	e.prov.setStatus(root, st)
+	if res, err := e.run(fix); err == nil || !strings.Contains(err.Error(), "answered for commit") {
+		t.Fatalf("result = %+v, err = %v; want an error", res, err)
 	}
 }
 
@@ -355,26 +433,33 @@ func TestEmptyAttemptOnItsOwnIsRejected(t *testing.T) {
 	}
 }
 
-func TestEmptyAttemptAfterFixesThatCancelOutIsRejected(t *testing.T) {
+func TestEmptyDiffCountsOnlyForAttempts(t *testing.T) {
 	t.Parallel()
-	// submit_fix judges the final tree against the failing commit, so an
-	// attempt that leaves the tree as it was is an empty diff there too.
-	tr := newTestRepo(t, testConfig)
-	root := tr.Failing("feature")
-	e := newTestEnv(tr)
-	e.prov.fail(root)
-	tr.Write("src/a.go", "package src\n\nfunc A() { _ = 1 }\n")
-	tr.Autofix("f1")
-	tr.Write("src/a.go", "package src\n\nfunc A() {}\n")
-	back := tr.Autofix("f1")
-	empty := tr.Attempt("f1", 1)
-	res := e.mustRun(empty)
-	if res.OK {
-		t.Fatalf("result = %+v, want a rejection", res)
-	}
-	for _, c := range []string{back, empty} {
-		if got := rules(verdict(t, res, c).Reasons); !slices.Equal(got, []string{policy.RuleEmptyDiff}) {
-			t.Errorf("rules of %s = %v, want empty_diff", c, got)
+	// submit_fix judges the commits below its attempt without empty_diff
+	// and the attempt's tree with it.
+	for _, realAttempt := range []bool{false, true} {
+		tr := newTestRepo(t, testConfig)
+		root := tr.Failing("feature")
+		e := newTestEnv(tr)
+		e.prov.fail(root)
+		tr.Write("src/a.go", "package src\n\nfunc A() { _ = 1 }\n")
+		tr.Autofix("f1")
+		tr.Write("src/a.go", "package src\n\nfunc A() {}\n")
+		back := tr.Autofix("f1") // back to the root's tree
+		if realAttempt {
+			tr.Write("src/b.go", "package src\n\nvar one = 1\nvar two = 2\nvar three = 3\nvar four = 4\nvar five = 5 // x\n")
+		}
+		attempt := tr.Attempt("f1", 1)
+		res := e.mustRun(attempt)
+		if got := verdict(t, res, back).Reasons; len(got) != 0 {
+			t.Errorf("real=%v: intermediate reasons = %+v, want none", realAttempt, got)
+		}
+		got := rules(verdict(t, res, attempt).Reasons)
+		if realAttempt && (len(got) != 0 || !res.OK) {
+			t.Errorf("real attempt: rules = %v, result %+v; want OK", got, res)
+		}
+		if !realAttempt && (!slices.Equal(got, []string{policy.RuleEmptyDiff}) || res.OK) {
+			t.Errorf("empty attempt: rules = %v, want empty_diff", got)
 		}
 	}
 }
@@ -443,6 +528,7 @@ func TestStackedRangeJudgesEveryFixCommit(t *testing.T) {
 	e.prov.fail(root2)
 	tr.Write("secrets/key", "k\n")
 	a2 := tr.Attempt("f2", 1)
+	e.prov.fail(a2)
 	tr.Remove("secrets/key")
 	tr.Write("src/a.go", "package src\n\nfunc A() { _ = 1 }\n\nfunc B() { _ = 2 }\n")
 	a3 := tr.Attempt("f2", 2)
@@ -515,5 +601,84 @@ func TestRequestValidation(t *testing.T) {
 	res, err := Run(context.Background(), e.options(tr.Repo), Request{Head: head, Base: head})
 	if err != nil || !res.OK || res.BaseBranch != "" || res.Base != head {
 		t.Errorf("explicit base: %+v, %v", res, err)
+	}
+}
+
+func TestCrissCrossDoesNotJudgeFixCommitsOnTheBase(t *testing.T) {
+	t.Parallel()
+	// main and feature each merged the other, so they have two merge bases.
+	// The fix chain is already on main; nothing about it is scripted.
+	tr := newTestRepo(t, testConfig)
+	tr.Failing("feature")
+	tr.Write("src/a.go", "package src\n\nfunc A() { _ = 1 }\n")
+	a1 := tr.Attempt("f1", 1)
+	tr.Git("checkout", "-q", "main")
+	// x is dated after a1, so git merge-base prefers x over a1 and a range
+	// from it would bring the fix chain back in.
+	cmd := exec.Command("git", "commit", "-q", "--allow-empty", "-m", "docs: main side")
+	cmd.Dir = tr.Dir
+	cmd.Env = append(os.Environ(), "GIT_COMMITTER_DATE=2099-01-01 00:00:00 +0000")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("commit x: %v\n%s", err, out)
+	}
+	x := tr.Git("rev-parse", "HEAD")
+	tr.Git("merge", "-q", "--no-ff", "-m", "merge feature", a1)
+	tr.Git("push", "-q", "origin", "main")
+	tr.Git("checkout", "-q", "feature")
+	tr.Git("merge", "-q", "--no-ff", "-m", "merge main side", x)
+	tr.Write("src/b.go", "package src\n")
+	head := tr.Commit("feat: y")
+	if bases := strings.Fields(tr.Git("merge-base", "--all", "main", head)); len(bases) != 2 {
+		t.Fatalf("merge bases = %v, want two", bases)
+	}
+	if mb := tr.Git("merge-base", "main", head); mb != x {
+		t.Fatalf("merge-base = %s, want x %s (the case where it matters)", mb, x)
+	}
+	e := newTestEnv(tr)
+	res := e.mustRun(head)
+	if !res.OK || len(res.FixCommits) != 0 || e.factoryN != 0 {
+		t.Fatalf("result = %+v, factory %d; want OK with no fix commits", res, e.factoryN)
+	}
+}
+
+func TestRangeOverTheCapIsAnError(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, testConfig)
+	var in strings.Builder
+	for i := range maxRangeCommits + 1 {
+		in.WriteString("commit refs/heads/big\ncommitter t <t@example.invalid> 0 +0000\ndata 1\nx\n")
+		if i == 0 {
+			in.WriteString("from " + tr.Git("rev-parse", "main") + "\n")
+		}
+		in.WriteString("\n")
+	}
+	runGit(t, tr.Dir, in.String(), "fast-import", "--quiet")
+	head := tr.Git("rev-parse", "big")
+	e := newTestEnv(tr)
+	if res, err := e.run(head); err == nil {
+		t.Fatalf("result = %+v, want an error", res)
+	}
+	// One commit fewer is fine.
+	if res, err := e.run(tr.Git("rev-parse", "big~1")); err != nil || !res.OK {
+		t.Fatalf("at the cap: %+v, %v", res, err)
+	}
+}
+
+func TestUnrelatedHistoryIsAnError(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, testConfig)
+	orphan := tr.Git("commit-tree", "main^{tree}", "-m", "orphan")
+	if res, err := newTestEnv(tr).run(orphan); err == nil || !strings.Contains(err.Error(), "merge base") {
+		t.Fatalf("result = %+v, err = %v; want a merge base error", res, err)
+	}
+}
+
+func TestInvalidBaseConfigIsNotReadWithoutFixCommits(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, "policy: [not a map\n")
+	head := tr.Failing("feature")
+	e := newTestEnv(tr)
+	if res := e.mustRun(head); !res.OK || e.factoryN != 0 {
+		t.Fatalf("result = %+v, factory %d; want OK", res, e.factoryN)
 	}
 }

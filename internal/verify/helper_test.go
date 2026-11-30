@@ -234,6 +234,13 @@ func (p *fakeProvider) fail(commit string) {
 	p.logs[id] = ci.StepLog{Step: step, Commit: commit, Log: lintLog}
 }
 
+// setStatus makes CommitStatus(commit) answer st.
+func (p *fakeProvider) setStatus(commit string, st ci.CommitStatus) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.statuses[commit] = st
+}
+
 func (p *fakeProvider) StatusCalls(commit string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()

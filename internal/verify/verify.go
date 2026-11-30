@@ -4,6 +4,13 @@
 // fixing agent cannot reach, in CI as a required check and in the pre-push
 // hook, so it trusts nothing the push brings: not the trailers' values, not
 // the shape of the history, not a regreen.yml inside the pushed commits.
+//
+// Only commits with a Regreen-Fix trailer are judged (maintainer decision
+// M1); ordinary commits are left to human review. A known, accepted limit
+// follows from that: an ordinary commit on top of fix commits starts a new
+// chain, with its own root and a fresh attempt count, so interleaving
+// ordinary commits resets the attempt budget. Each fix commit still has to
+// pass the full policy against a commit whose CI failed.
 package verify
 
 import (
@@ -27,6 +34,13 @@ import (
 // and in CI.
 const RuleNotLinear = "unexpected_commits"
 
+// RuleNotAFailure is the rule of a fix commit built on a commit whose CI did
+// not fail. submit_fix only works on a commit the CI provider reports as
+// failed; without the same evidence, attempts stacked in one push would
+// each be judged against an attempt nobody ran CI on, and every size limit
+// would apply once per attempt instead of once.
+const RuleNotAFailure = "not_a_failed_commit"
+
 // Limits on what one run reads.
 const (
 	maxRangeCommits = 5000    // commits in base..head; more is an error, never a partial verdict
@@ -41,8 +55,9 @@ const fullHistoryHint = "the repository is a shallow clone; fetch the full histo
 type Options struct {
 	Repo *vcs.Repo
 	// Provider returns the CI provider. It is called at most once, and only
-	// when a fix commit needs the files named by its root's failure logs
-	// (edit_scope files_in_errors).
+	// when the push holds a fix commit to judge: the CI status of the commit
+	// each fix is built on, and (edit_scope files_in_errors) the failure logs
+	// of its chain root, come from it.
 	Provider func(context.Context) (ci.Provider, error)
 	CIRepo   ci.Repo      // which repository the provider is asked about
 	Remote   string       // default "origin"
@@ -52,7 +67,11 @@ type Options struct {
 // Request names the push to verify.
 type Request struct {
 	Head string // full hex; required
-	Base string // full hex; "" = the tip of the remote's default branch
+	// Base is a full hex commit name; "" means the tip of the remote's
+	// default branch. The policy is read from it, so it must be a commit of
+	// the protected base branch, never the pushed branch's old tip (which
+	// the pusher controls).
+	Base string
 }
 
 // CommitVerdict is the judgement of one fix commit.
@@ -72,12 +91,14 @@ type Result struct {
 	Message    string          // one line for humans; holds no text from commits or the remote
 }
 
-// Run judges every commit with a Regreen-Fix trailer that head brings over
-// its merge base with base. Commits without the trailer are left to human
-// review (maintainer decision M1). Each fix commit is judged on its own
-// chain (vcs.Chain): against the nearest attempt commit below it, or the
-// chain root, with the attempts below it counted, never read from trailer
-// values. An error means verify could not decide; it is never a pass.
+// Run judges every commit with a Regreen-Fix trailer that is reachable from
+// head and not from base (histories with no common ancestor are an error).
+// Commits without the trailer are left to human review (maintainer decision
+// M1). Each fix commit is judged on its own chain (vcs.Chain): against the
+// nearest attempt commit below it, or the chain root, which must be a
+// commit whose CI failed, with the attempts below it counted, never read
+// from trailer values. An error means verify could not decide; it is never
+// a pass.
 func Run(ctx context.Context, o Options, req Request) (Result, error) {
 	if o.Repo == nil {
 		return Result{}, errors.New("verify: no repository")
@@ -88,18 +109,19 @@ func Run(ctx context.Context, o Options, req Request) (Result, error) {
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.DiscardHandler)
 	}
-	r := &run{o: o, files: map[string][]string{}}
+	r := &run{o: o, files: map[string][]string{}, statuses: map[string]ci.CommitStatus{}}
 	return r.run(ctx, req)
 }
 
 // run holds the state of one Run.
 type run struct {
-	o       Options
-	shallow bool
-	prov    ci.Provider
-	provErr error
-	provSet bool
-	files   map[string][]string // error files per chain root
+	o        Options
+	shallow  bool
+	prov     ci.Provider
+	provErr  error
+	provSet  bool
+	files    map[string][]string        // error files per chain root
+	statuses map[string]ci.CommitStatus // CI status per commit
 }
 
 func (r *run) run(ctx context.Context, req Request) (Result, error) {
@@ -127,11 +149,13 @@ func (r *run) run(ctx context.Context, req Request) (Result, error) {
 		return Result{}, fmt.Errorf("check for a shallow clone: %w", err)
 	}
 
-	mb, err := repo.MergeBase(ctx, res.Base, head)
-	if err != nil {
+	// The merge base is only needed to refuse unrelated histories. The range
+	// is base..head, not merge-base..head: in a criss-cross history the two
+	// differ, and fix commits already on the base are not judged again.
+	if _, err := repo.MergeBase(ctx, res.Base, head); err != nil {
 		return Result{}, r.historyErr(fmt.Errorf("find the merge base of %s and %s: %w", res.Base, head, err))
 	}
-	commits, err := repo.Range(ctx, mb, head, maxRangeCommits)
+	commits, err := repo.Range(ctx, res.Base, head, maxRangeCommits)
 	if err != nil {
 		return Result{}, r.historyErr(fmt.Errorf("list the commits of the push: %w", err))
 	}
@@ -264,6 +288,21 @@ func (r *run) judgeCommit(ctx context.Context, cfg *config.Repo, c vcs.Commit) (
 		v.Attempt = attemptsUsed + 1
 	}
 
+	// The fix must be built on a commit whose CI failed, as submit_fix's
+	// always is.
+	st, err := r.status(ctx, v.Against)
+	if err != nil {
+		return CommitVerdict{}, err
+	}
+	if st.Status != ci.StatusFailure {
+		v.Reasons = append(v.Reasons, judge.Reason{
+			Rule: RuleNotAFailure,
+			Message: fmt.Sprintf("the commit this fix is built on, %s, did not fail CI (status %q), so regreen had nothing to fix there",
+				short(v.Against), st.Status),
+		})
+		return v, nil
+	}
+
 	var errorFiles []string
 	if cfg.Policy.EditScope != policy.ScopeAny {
 		if errorFiles, err = r.errorFiles(ctx, cfg, chain.Root); err != nil {
@@ -274,11 +313,16 @@ func (r *run) judgeCommit(ctx context.Context, cfg *config.Repo, c vcs.Commit) (
 	if err != nil {
 		return CommitVerdict{}, fmt.Errorf("judge commit %s: %w", c.Hash, err)
 	}
-	// An empty diff stands as a reason for every commit: the empty attempt
-	// commit submit_fix makes after an autofix is diffed against the root
-	// (or the previous attempt), so it carries the autofix's changes, and an
-	// attempt that leaves the tree as it was is rejected by submit_fix too.
-	v.Reasons = append(v.Reasons, reasons...)
+	// submit_fix judges the commits below its attempt without empty_diff (a
+	// commit that brings the tree back is not a violation by itself) and the
+	// attempt's tree with it, so the same split applies here: empty_diff
+	// counts only for an attempt commit.
+	for _, reason := range reasons {
+		if reason.Rule == policy.RuleEmptyDiff && !c.Attempt {
+			continue
+		}
+		v.Reasons = append(v.Reasons, reason)
+	}
 	return v, nil
 }
 
@@ -292,17 +336,43 @@ func (r *run) errorFiles(ctx context.Context, cfg *config.Repo, root string) ([]
 	if err != nil {
 		return nil, err
 	}
+	st, err := r.status(ctx, root)
+	if err != nil {
+		return nil, err
+	}
 	known, err := r.o.Repo.ListFiles(ctx, root)
 	if err != nil {
 		return nil, fmt.Errorf("list the files of %s: %w", root, err)
 	}
-	files, err := judge.ErrorFiles(ctx, prov, r.o.CIRepo, root, nil, cfg.Checks, known)
+	// The status was checked to name root; passing it saves a second call.
+	files, err := judge.ErrorFiles(ctx, prov, r.o.CIRepo, root, &st, cfg.Checks, known)
 	if err != nil {
 		return nil, fmt.Errorf("find the files the fix of %s may edit: %w", root, err)
 	}
 	r.o.Logger.InfoContext(ctx, "error files read", slog.String("root", root), slog.String("files", strconv.Quote(fmt.Sprint(files))))
 	r.files[root] = files
 	return files, nil
+}
+
+// status returns the CI status of commit, asking the provider once per
+// commit. An answer about another commit is an error, never a verdict.
+func (r *run) status(ctx context.Context, commit string) (ci.CommitStatus, error) {
+	if st, ok := r.statuses[commit]; ok {
+		return st, nil
+	}
+	prov, err := r.provider(ctx)
+	if err != nil {
+		return ci.CommitStatus{}, err
+	}
+	st, err := prov.CommitStatus(ctx, r.o.CIRepo, commit)
+	if err != nil {
+		return ci.CommitStatus{}, fmt.Errorf("read the CI status of %s: %w", commit, err)
+	}
+	if st.Commit != commit {
+		return ci.CommitStatus{}, fmt.Errorf("the provider answered for commit %q, not %s", st.Commit, commit)
+	}
+	r.statuses[commit] = st
+	return st, nil
 }
 
 // provider calls Options.Provider at most once.
