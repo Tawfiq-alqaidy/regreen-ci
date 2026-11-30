@@ -72,6 +72,8 @@ func TestRunCommandEnvironment(t *testing.T) {
 	t.Setenv(helperEnv, "1")
 	t.Setenv("GH_TOKEN", "secret-gh")
 	t.Setenv("GITHUB_TOKEN", "secret-github")
+	t.Setenv("GH_ENTERPRISE_TOKEN", "secret-gh-enterprise")
+	t.Setenv("GITHUB_ENTERPRISE_TOKEN", "secret-github-enterprise")
 	t.Setenv("REGREEN", "0")
 	res, err := runnerService(time.Minute).runCommand(context.Background(), t.TempDir(), helperCommand("print-env"))
 	if err != nil {
@@ -82,7 +84,7 @@ func TestRunCommandEnvironment(t *testing.T) {
 	for _, l := range lines {
 		key, _, _ := strings.Cut(l, "=")
 		switch strings.ToUpper(key) {
-		case "GH_TOKEN", "GITHUB_TOKEN":
+		case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
 			t.Fatalf("token variable reached the command: %q", key)
 		case "REGREEN":
 			regreen = append(regreen, l)

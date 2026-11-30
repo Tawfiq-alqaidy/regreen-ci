@@ -92,16 +92,17 @@ func (s *Service) runCommand(ctx context.Context, dir, command string) (commandR
 	return res, nil
 }
 
-// commandEnv returns environ without the GitHub token variables and with
-// REGREEN=1, so a check command cannot read the token regreen may hold and
-// can tell that regreen runs it. Names are compared case-insensitively
+// commandEnv returns environ without the GitHub token variables (the
+// github.com ones and the GitHub Enterprise ones gh reads) and with
+// REGREEN=1, so a check command cannot read a token the developer's
+// environment holds and can tell that regreen runs it. Names are compared case-insensitively
 // because Windows environment names are.
 func commandEnv(environ []string) []string {
 	out := make([]string, 0, len(environ)+1)
 	for _, kv := range environ {
 		key, _, _ := strings.Cut(kv, "=")
 		switch strings.ToUpper(key) {
-		case "GH_TOKEN", "GITHUB_TOKEN", "REGREEN":
+		case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "REGREEN":
 			continue
 		}
 		out = append(out, kv)
