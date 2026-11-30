@@ -69,6 +69,8 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !ok {
 		in = io.NopCloser(stdin)
 	}
+	// After SIGINT or SIGTERM, Run returns the cancellation as an error;
+	// that is the normal way to stop, so it exits 0.
 	if err := mcpserver.Run(ctx, svc, resolveVersion(version, readBuildInfo), in, nopWriteCloser{stdout}, logger); err != nil && ctx.Err() == nil {
 		_, _ = fmt.Fprintf(stderr, "regreen mcp: %v\n", err)
 		return exitError

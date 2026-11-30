@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -60,6 +62,13 @@ func TestMCPServes(t *testing.T) {
 	}
 	t.Chdir(repo)
 	t.Setenv("REGREEN_STATE_DIR", t.TempDir())
+	// Keep git away from the developer's own configuration.
+	empty := filepath.Join(t.TempDir(), "empty")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", empty)
+	t.Setenv("GIT_CONFIG_SYSTEM", empty)
 
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
