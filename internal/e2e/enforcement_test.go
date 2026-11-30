@@ -208,6 +208,12 @@ func TestNoVerifyPushIsCaughtByVerify(t *testing.T) {
 	e, commit := startHandFix(t)
 	if runtime.GOOS != "windows" {
 		e.install() // the hook is in place, and skipped
+		// "The hook did not run" below means something only if there was a
+		// hook to run.
+		hook := filepath.Join(e.dev, ".git", "hooks", "pre-push")
+		if fi, err := os.Stat(hook); err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o100 == 0 {
+			t.Fatalf("pre-push hook %s is not an executable file before the --no-verify push: %v", hook, err)
+		}
 	}
 	bad := e.handFix(badFix)
 	git(t, e.dev, "push", "-q", "--no-verify", "origin", "feature")
