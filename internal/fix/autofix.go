@@ -88,6 +88,14 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 			"so that your edits never end up in the autofix commit. Call submit_fix with your edits instead, or discard them and call apply_autofix again",
 			res.Workdir)
 	}
+	// git status calls a file marked assume-unchanged or skip-worktree clean
+	// whatever it holds; the commands' changes could then be neither staged
+	// truthfully nor discarded without overwriting that file.
+	if flagged, err := work.IndexFlags(ctx); err != nil {
+		return AutofixResult{}, fmt.Errorf("read the index flags of the workdir: %w", err)
+	} else if flagged {
+		return AutofixResult{}, indexFlagsError(work.Dir(), vcs.ErrIndexFlags)
+	}
 
 	// The autofix commit is pushed later together with everything below it,
 	// so it must not be built on history the policy has not judged.
@@ -110,8 +118,7 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 	s.progress(ctx, "running the fix command of check "+strconv.Quote(check.Name))
 	fixRes, err := s.runCommand(ctx, work.Dir(), check.Fix)
 	if err != nil {
-		s.discard(ctx, work)
-		return AutofixResult{}, fmt.Errorf("run the fix command of check %q: %w", check.Name, err)
+		return AutofixResult{}, s.discarded(ctx, work, fmt.Errorf("run the fix command of check %q: %w", check.Name, err))
 	}
 	s.log.InfoContext(ctx, "fix command ran",
 		slog.String("check", strconv.Quote(check.Name)),
@@ -119,20 +126,16 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 		slog.Bool("timed_out", fixRes.TimedOut),
 		slog.String("output", strconv.Quote(fixRes.Output)))
 	if fixRes.TimedOut {
-		s.discard(ctx, work)
-		return AutofixResult{}, fmt.Errorf("the fix command of check %q timed out after %v; its changes were discarded",
-			check.Name, s.o.CommandTimeout)
+		return AutofixResult{}, s.discarded(ctx, work, fmt.Errorf("the fix command of check %q timed out after %v",
+			check.Name, s.o.CommandTimeout))
 	}
 	s.progress(ctx, "re-running check "+strconv.Quote(check.Name))
 	runRes, err := s.runCommand(ctx, work.Dir(), check.Run)
 	if err != nil {
-		s.discard(ctx, work)
-		return AutofixResult{}, fmt.Errorf("run check %q: %w", check.Name, err)
+		return AutofixResult{}, s.discarded(ctx, work, fmt.Errorf("run check %q: %w", check.Name, err))
 	}
 	if runRes.TimedOut {
-		s.discard(ctx, work)
-		return AutofixResult{}, fmt.Errorf("check %q timed out after %v; the fix command's changes were discarded",
-			check.Name, s.o.CommandTimeout)
+		return AutofixResult{}, s.discarded(ctx, work, fmt.Errorf("check %q timed out after %v", check.Name, s.o.CommandTimeout))
 	}
 	passes := runRes.ExitCode == 0
 	if !passes {
@@ -142,8 +145,7 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 	}
 
 	if unchanged, err := work.IsClean(ctx); err != nil {
-		s.discard(ctx, work)
-		return AutofixResult{}, fmt.Errorf("check the workdir for changes: %w", err)
+		return AutofixResult{}, s.discarded(ctx, work, fmt.Errorf("check the workdir for changes: %w", err))
 	} else if unchanged {
 		res.Status = autofixUnchanged
 		if passes {
@@ -157,22 +159,27 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 	}
 
 	if err := work.StageAll(ctx); err != nil {
-		s.discard(ctx, work)
-		return AutofixResult{}, fmt.Errorf("stage the fix command's changes: %w", err)
+		if errors.Is(err, vcs.ErrIndexFlags) {
+			// Set while the commands ran; discarding would overwrite the
+			// flagged files, so the changes are left where they are.
+			return AutofixResult{}, indexFlagsError(work.Dir(), err)
+		}
+		return AutofixResult{}, s.discarded(ctx, work, fmt.Errorf("stage the fix command's changes: %w", err))
 	}
 	tree, err := work.WriteTree(ctx)
 	if err != nil {
-		s.discard(ctx, work)
-		return AutofixResult{}, fmt.Errorf("write the tree: %w", err)
+		return AutofixResult{}, s.discarded(ctx, work, fmt.Errorf("write the tree: %w", err))
 	}
 	// Attempts are not judged here: an autofix is not an attempt.
 	reasons, err := s.judge(ctx, fc, tree, 0)
 	if err != nil {
-		s.discard(ctx, work)
-		return AutofixResult{}, err
+		return AutofixResult{}, s.discarded(ctx, work, err)
 	}
 	if len(reasons) > 0 {
-		s.discard(ctx, work)
+		if err := s.discard(ctx, work); err != nil {
+			return AutofixResult{}, fmt.Errorf("the fix command's changes break the policy:\n%s\nand could not be discarded: %w",
+				formatReasons(reasons), err)
+		}
 		res.Status = autofixUnchanged
 		res.Message = fmt.Sprintf("The fix command's changes break the policy and were discarded:\n%s\nThis does not count as an attempt. "+
 			"Next: edit the files inside the workdir %s yourself, then call submit_fix.", formatReasons(reasons), res.Workdir)
@@ -180,8 +187,7 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 	}
 	hash, err := work.Commit(ctx, tree, vcs.CommitOptions{Message: autofixMessage(check.Name, failureID)})
 	if err != nil {
-		s.discard(ctx, work)
-		return AutofixResult{}, fmt.Errorf("commit the fix command's changes: %w", err)
+		return AutofixResult{}, s.discarded(ctx, work, fmt.Errorf("commit the fix command's changes: %w", err))
 	}
 	s.log.InfoContext(ctx, "autofix committed",
 		slog.String("check", strconv.Quote(check.Name)), slog.String("commit", hash), slog.Bool("check_passes", passes))
@@ -211,13 +217,30 @@ func findCheck(cfg *config.Repo, name string) (config.Check, bool) {
 
 // discard throws away every change in a workdir that was clean before the
 // commands ran. It runs even when ctx has ended, since leaving a command's
-// half-done changes behind would mix them into the agent's edits. A failure
-// is only logged; the caller is already returning a result or an error.
-func (s *Service) discard(ctx context.Context, work *vcs.Repo) {
-	if err := work.RestoreClean(context.WithoutCancel(ctx)); err != nil {
-		s.log.WarnContext(ctx, "could not discard the fix command's changes",
-			slog.String("workdir", work.Dir()), slog.String("error", strconv.Quote(err.Error())))
+// half-done changes behind would mix them into the agent's edits. It returns
+// an error when nothing was discarded: vcs refuses to discard while an index
+// entry is marked assume-unchanged or skip-worktree, since reset --hard
+// would overwrite that file.
+func (s *Service) discard(ctx context.Context, work *vcs.Repo) error {
+	err := work.RestoreClean(context.WithoutCancel(ctx))
+	if err == nil {
+		return nil
 	}
+	s.log.WarnContext(ctx, "could not discard the fix command's changes",
+		slog.String("workdir", work.Dir()), slog.String("error", strconv.Quote(err.Error())))
+	if errors.Is(err, vcs.ErrIndexFlags) {
+		return indexFlagsError(work.Dir(), err)
+	}
+	return fmt.Errorf("discard the fix command's changes: %w", err)
+}
+
+// discarded discards the commands' changes and returns cause, saying
+// whether they were discarded.
+func (s *Service) discarded(ctx context.Context, work *vcs.Repo, cause error) error {
+	if err := s.discard(ctx, work); err != nil {
+		return fmt.Errorf("%w; the fix command's changes were not discarded and are still in the workdir: %w", cause, err)
+	}
+	return fmt.Errorf("%w; the fix command's changes were discarded", cause)
 }
 
 // judge applies the full policy to the cumulative diff from the failing

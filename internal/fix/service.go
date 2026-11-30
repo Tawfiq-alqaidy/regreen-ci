@@ -384,7 +384,9 @@ func isWorktreeRoot(ctx context.Context, dir string) bool {
 // depend on the commit: it is where regreen puts workdirs; a worktree is a
 // registered worktree of this repository reached without symlinks; the main
 // checkout is on a branch whose upstream is the claim's remote and branch,
-// so that a fix made there belongs to that branch.
+// so that a fix made there belongs to that branch, and its index has no
+// entry marked assume-unchanged or skip-worktree (see canFixInPlace), so
+// that nothing regreen stages or discards there can touch such a file.
 func (s *Service) validWorkdir(ctx context.Context, t target, c state.Claim) (string, error) {
 	dir, err := s.claimWorkdir(t, c)
 	if err != nil {
@@ -401,6 +403,14 @@ func (s *Service) validWorkdir(ctx context.Context, t target, c state.Claim) (st
 	}
 	if !s.checkoutTracks(ctx, c.Remote, c.Branch) {
 		return "", fmt.Errorf("the checkout %s is no longer on a branch that tracks %s/%s", dir, c.Remote, c.Branch)
+	}
+	flagged, err := s.o.Repo.At(dir).IndexFlags(ctx)
+	if err != nil {
+		return "", fmt.Errorf("read the index flags of %s: %w", dir, err)
+	}
+	if flagged {
+		return "", fmt.Errorf("the checkout %s now has index entries marked assume-unchanged or skip-worktree, "+
+			"so regreen no longer works in it (it leaves the developer's files and marks alone)", dir)
 	}
 	return dir, nil
 }

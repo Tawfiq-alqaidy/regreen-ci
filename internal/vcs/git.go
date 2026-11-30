@@ -158,13 +158,20 @@ func (r *Repo) git(ctx context.Context, args ...string) ([]byte, error) {
 // bytes of stdout and whether the output was longer (git is killed as soon
 // as that is known, and a kill caused by the cap is not an error).
 func (r *Repo) gitLimit(ctx context.Context, limit int64, args ...string) (out []byte, over bool, err error) {
-	return r.gitRun(ctx, nil, limit, args...)
+	return r.gitRun(ctx, nil, nil, limit, args...)
+}
+
+// gitStream runs one git command and hands its stdout to w as it arrives,
+// with no cap: w keeps only what it needs, so output of any size is read.
+func (r *Repo) gitStream(ctx context.Context, w io.Writer, args ...string) error {
+	_, _, err := r.gitRun(ctx, nil, w, 0, args...)
+	return err
 }
 
 // gitInput runs one git command with stdin as its standard input. Its
 // stdout is read under the default cap and discarded: no caller needs it.
 func (r *Repo) gitInput(ctx context.Context, stdin string, args ...string) error {
-	_, over, err := r.gitRun(ctx, strings.NewReader(stdin), defaultStdoutCap, args...)
+	_, over, err := r.gitRun(ctx, strings.NewReader(stdin), nil, defaultStdoutCap, args...)
 	if err != nil {
 		return err
 	}
@@ -175,8 +182,10 @@ func (r *Repo) gitInput(ctx context.Context, stdin string, args ...string) error
 }
 
 // gitRun is the code that starts git; stdin is nil for every call that has
-// nothing to send, so git never inherits ours.
-func (r *Repo) gitRun(ctx context.Context, stdin io.Reader, limit int64, args ...string) (out []byte, over bool, err error) {
+// nothing to send, so git never inherits ours. stdout is read into a buffer
+// capped at limit, or, when sink is set, handed to sink with no cap (out is
+// then nil).
+func (r *Repo) gitRun(ctx context.Context, stdin io.Reader, sink io.Writer, limit int64, args ...string) (out []byte, over bool, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -205,6 +214,9 @@ func (r *Repo) gitRun(ctx context.Context, stdin io.Reader, limit int64, args ..
 	stdout := &capBuf{limit: limit, onOver: cancel}
 	stderr := &capBuf{limit: stderrCap}
 	cmd.Stdout = stdout
+	if sink != nil {
+		cmd.Stdout = sink
+	}
 	cmd.Stderr = stderr
 
 	runErr := cmd.Run()
@@ -212,6 +224,9 @@ func (r *Repo) gitRun(ctx context.Context, stdin io.Reader, limit int64, args ..
 		return stdout.buf.Bytes(), true, nil
 	}
 	if runErr == nil {
+		if sink != nil {
+			return nil, false, nil
+		}
 		return stdout.buf.Bytes(), false, nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {

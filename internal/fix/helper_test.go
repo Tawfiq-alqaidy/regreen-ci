@@ -168,6 +168,23 @@ func runHelper(mode string, args []string) int {
 			return 1
 		}
 		return 0
+	case "flag-and-write":
+		// args: update-index flag, file, content[, "sleep"]. Marks file in
+		// the index of the working tree it runs in, writes content to it,
+		// and hangs when asked to.
+		cmd := exec.Command("git", "update-index", args[0], "--", args[1]) //nolint:gosec // G204: test helper
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			return 1
+		}
+		if err := os.WriteFile(args[1], []byte(args[2]), 0o600); err != nil { //nolint:gosec // G703: test helper writes the file the test named
+			fmt.Println(err)
+			return 1
+		}
+		if len(args) > 3 && args[3] == "sleep" {
+			time.Sleep(time.Minute)
+		}
+		return 0
 	case "write-file-later":
 		time.Sleep(1500 * time.Millisecond)
 		_ = os.WriteFile(args[0], []byte("too late"), 0o600) //nolint:gosec // G703: test helper writes the marker the test named

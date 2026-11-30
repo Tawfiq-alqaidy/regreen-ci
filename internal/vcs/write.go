@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -31,54 +30,26 @@ func noHooks() (args []string, cleanup func(), err error) {
 //
 // git add skips index entries marked assume-unchanged or skip-worktree and
 // keeps whatever blob the index holds for them, so the staged tree would not
-// be the files on disk. Those bits are agent-writable; StageAll clears them
-// first. A skip-worktree entry whose file is absent (a sparse checkout) is
-// an error: staging it would record a deletion the user never made.
+// be the files on disk. Those bits are how developers keep local overrides
+// out of commits, so StageAll never clears them: when any entry has one, it
+// returns ErrIndexFlags and leaves the index and the working tree alone.
 func (r *Repo) StageAll(ctx context.Context) error {
-	if err := r.clearIndexBits(ctx); err != nil {
+	if err := r.refuseIndexFlags(ctx); err != nil {
 		return err
 	}
 	_, err := r.git(ctx, "add", "-A", "--", ".")
 	return err
 }
 
-// clearIndexBits clears the assume-unchanged and skip-worktree bits of every
-// index entry. git update-index applies only one of the two flags to each
-// path it reads, so they are cleared in two runs.
-func (r *Repo) clearIndexBits(ctx context.Context) error {
-	out, err := r.git(ctx, "ls-files", "-v", "-z")
+// refuseIndexFlags returns ErrIndexFlags when an index entry has the
+// assume-unchanged or skip-worktree bit.
+func (r *Repo) refuseIndexFlags(ctx context.Context) error {
+	flagged, err := r.IndexFlags(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("read the index flags: %w", err)
 	}
-	var assumed, skipped []string
-	for _, e := range strings.Split(string(out), "\x00") {
-		if len(e) < 3 || e[1] != ' ' {
-			continue
-		}
-		tag, path := e[0], e[2:]
-		// ls-files -v prints the tag in lower case for assume-unchanged
-		// entries and S (s with both bits) for skip-worktree ones.
-		if tag >= 'a' && tag <= 'z' {
-			assumed = append(assumed, path)
-		}
-		if tag == 'S' || tag == 's' {
-			if _, err := os.Lstat(filepath.Join(r.dir, filepath.FromSlash(path))); err != nil {
-				return fmt.Errorf("%q is marked skip-worktree and is not in the working tree (a sparse checkout?); "+
-					"regreen stages only full working trees", path)
-			}
-			skipped = append(skipped, path)
-		}
-	}
-	for _, run := range []struct {
-		flag  string
-		paths []string
-	}{{"--no-assume-unchanged", assumed}, {"--no-skip-worktree", skipped}} {
-		if len(run.paths) == 0 {
-			continue
-		}
-		if err := r.gitInput(ctx, strings.Join(run.paths, "\x00")+"\x00", "update-index", run.flag, "-z", "--stdin"); err != nil {
-			return fmt.Errorf("clear %s: %w", run.flag, err)
-		}
+	if flagged {
+		return fmt.Errorf("%w in %s", ErrIndexFlags, r.dir)
 	}
 	return nil
 }
@@ -200,7 +171,15 @@ func (r *Repo) Push(ctx context.Context, remote, commit, branch string) error {
 // to remove everything). It is destructive: the caller
 // must have verified that the tree was clean before the changes it is
 // undoing were made, or work is lost for good.
+//
+// git status reports a file marked assume-unchanged or skip-worktree as
+// clean whatever it holds, and git reset --hard overwrites it, so
+// RestoreClean refuses with ErrIndexFlags when any entry has one of those
+// bits, and changes nothing.
 func (r *Repo) RestoreClean(ctx context.Context) error {
+	if err := r.refuseIndexFlags(ctx); err != nil {
+		return err
+	}
 	if _, err := r.git(ctx, "reset", "--hard", "--no-recurse-submodules", "HEAD"); err != nil {
 		return err
 	}

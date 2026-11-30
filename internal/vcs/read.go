@@ -2,6 +2,7 @@ package vcs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -309,4 +310,46 @@ func (r *Repo) IsAncestor(ctx context.Context, ancestor, descendant string) (boo
 		return false, nil
 	}
 	return false, err
+}
+
+// ErrIndexFlags means an index entry is marked assume-unchanged or
+// skip-worktree. git add skips such entries and keeps whatever blob the index
+// holds for them, and git reset --hard overwrites their files, so neither
+// staging nor discarding can be done truthfully or safely. Developers set
+// these bits to keep local overrides (local config, credentials) out of
+// commits; regreen never clears them.
+var ErrIndexFlags = errors.New("index entries are marked assume-unchanged or skip-worktree")
+
+// IndexFlags reports whether any index entry has the assume-unchanged or
+// skip-worktree bit. It reads git ls-files -v as a stream and keeps only the
+// tag of each entry, so an index of any size is read to the end.
+func (r *Repo) IndexFlags(ctx context.Context) (bool, error) {
+	var scan indexFlagScanner
+	if err := r.gitStream(ctx, &scan, "ls-files", "-v", "-z"); err != nil {
+		return false, err
+	}
+	return scan.flagged, nil
+}
+
+// indexFlagScanner reads git ls-files -v -z output: entries of "<tag> <path>"
+// ending in NUL. The tag is lower case for an assume-unchanged entry and S
+// (s with both bits) for a skip-worktree one.
+type indexFlagScanner struct {
+	inEntry bool // past the first byte of the current entry
+	flagged bool
+}
+
+func (s *indexFlagScanner) Write(p []byte) (int, error) {
+	for _, b := range p {
+		switch {
+		case b == 0:
+			s.inEntry = false
+		case !s.inEntry:
+			s.inEntry = true
+			if (b >= 'a' && b <= 'z') || b == 'S' {
+				s.flagged = true
+			}
+		}
+	}
+	return len(p), nil
 }

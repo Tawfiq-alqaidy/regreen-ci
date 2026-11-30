@@ -385,6 +385,9 @@ func (s *Service) unpushedAttempt(ctx context.Context, fc *fixContext, failureID
 // index.
 func (s *Service) stagedTree(ctx context.Context, work *vcs.Repo) (string, error) {
 	if err := work.StageAll(ctx); err != nil {
+		if errors.Is(err, vcs.ErrIndexFlags) {
+			return "", indexFlagsError(work.Dir(), err)
+		}
 		return "", fmt.Errorf("stage the workdir: %w", err)
 	}
 	tree, err := work.WriteTree(ctx)
@@ -488,4 +491,16 @@ func (s *Service) reject(ctx context.Context, fc *fixContext, sub submission, re
 	}
 	s.lastRejected[fc.repoKey+"\x00"+fc.commit] = rejectedSubmission{submission: sub, result: res}
 	return res
+}
+
+// indexFlagsError is the tool error for a workdir whose index has entries
+// marked assume-unchanged or skip-worktree. The workdir was free of them
+// when regreen chose it, so something set them since (the agent, in a
+// regreen worktree). regreen never clears them: they may hold a
+// developer's local override. err is the vcs.ErrIndexFlags it wraps.
+func indexFlagsError(dir string, err error) error {
+	return fmt.Errorf("index entries in the workdir %s are marked assume-unchanged or skip-worktree, so regreen cannot "+
+		"stage what those files hold (git ls-files -v shows them with a lower-case or S tag). Nothing was staged, committed, "+
+		"pushed or discarded, and no attempt was counted. Clear the marks (git update-index --no-assume-unchanged <path>, "+
+		"git update-index --no-skip-worktree <path>) or report this to the developer, then call the tool again: %w", dir, err)
 }

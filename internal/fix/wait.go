@@ -258,7 +258,10 @@ func (s *Service) targetBranch(ctx context.Context, t target, commit string) (br
 
 // canFixInPlace reports whether the developer's own checkout can be the
 // workdir: it is at commit, on a branch that tracks remote/branch, and has
-// no changes of its own.
+// no changes of its own. An index entry marked assume-unchanged or
+// skip-worktree counts as a change: git status calls such a file clean
+// whatever it holds (typically a local override the developer keeps out of
+// commits), and regreen can neither stage nor discard around it.
 func (s *Service) canFixInPlace(ctx context.Context, remote, branch, commit string) bool {
 	head, err := s.o.Repo.Head(ctx)
 	if err != nil || head != commit {
@@ -268,7 +271,11 @@ func (s *Service) canFixInPlace(ctx context.Context, remote, branch, commit stri
 		return false
 	}
 	clean, err := s.o.Repo.IsClean(ctx)
-	return err == nil && clean
+	if err != nil || !clean {
+		return false
+	}
+	flagged, err := s.o.Repo.IndexFlags(ctx)
+	return err == nil && !flagged
 }
 
 // prepareWorktree makes the worktree at path hold commit: it creates it, or

@@ -1235,26 +1235,3 @@ func TestSubmitFixJudgesAnUnpushedAttemptAgain(t *testing.T) {
 		t.Fatalf("again %+v, %v, rejections %d", again, err, e.rejections(c))
 	}
 }
-
-// What is staged is what the workdir holds: an assume-unchanged entry whose
-// index blob differs from the file does not decide the committed tree.
-func TestSubmitFixStagesWhatTheWorkdirHolds(t *testing.T) {
-	t.Parallel()
-	e, _ := fixEnv(t, lintOnlyConfig("3"))
-	tr := e.tr
-	tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "1 //nolint", 1))
-	tr.Git("add", "src/a.go")
-	tr.Git("update-index", "--assume-unchanged", "src/a.go")
-	clean := strings.Replace(brokenA, "BAD", "1", 1)
-	tr.Write("src/a.go", clean)
-	res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Status != "pushed" {
-		t.Fatalf("result %+v", res)
-	}
-	if got := runGit(t, tr.Origin, "show", res.Commit+":src/a.go"); got != strings.TrimSpace(clean) {
-		t.Fatalf("pushed src/a.go is not the workdir's file")
-	}
-}
