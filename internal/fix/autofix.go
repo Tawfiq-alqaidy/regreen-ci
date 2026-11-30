@@ -98,7 +98,7 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 	if !linear {
 		return AutofixResult{}, errors.New(unexpectedCommits(fc).Message)
 	}
-	if reasons, err := s.judgeCommits(ctx, fc, commits, 0); err != nil {
+	if reasons, err := s.judgeCommits(ctx, fc, commits, 0, ""); err != nil {
 		return AutofixResult{}, err
 	} else if len(reasons) > 0 {
 		return AutofixResult{}, fmt.Errorf("the commits above %s break the policy, so apply_autofix will not build on them:\n%s",

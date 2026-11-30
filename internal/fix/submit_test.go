@@ -2,6 +2,7 @@ package fix
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -995,5 +996,158 @@ func TestSubmitFixCommitFailureIsAnError(t *testing.T) {
 	}
 	if tr.Git("rev-parse", "HEAD") != c || remoteTip(t, tr) != c || e.rejections(c) != 0 {
 		t.Fatal("committed, pushed or counted")
+	}
+}
+
+// hashObject writes content as a blob of tr and returns its hash.
+func hashObject(t *testing.T, tr *testRepo, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "blob")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return tr.Git("hash-object", "-w", p)
+}
+
+// The re-reviewer's probe: the commit that removes a bad file is grafted
+// onto the failing commit with a replace ref, which hides the bad commit
+// from git's view. The push would send it anyway, so it must be judged.
+func TestSubmitFixSeesThroughAGraftedHistory(t *testing.T) {
+	t.Parallel()
+	e, c := fixEnv(t, fixConfig())
+	tr := e.tr
+	tr.Write("secrets/key", "token //nolint\n")
+	bad := fixTrailerCommit(tr, "add")
+	if err := os.Remove(filepath.Join(tr.Dir, "secrets", "key")); err != nil {
+		t.Fatal(err)
+	}
+	remove := fixTrailerCommit(tr, "remove")
+	tr.Git("replace", "--graft", remove, c)
+	if p := tr.Git("rev-parse", remove+"^"); p != c {
+		t.Fatalf("setup: the graft does not take effect (parent %s)", p)
+	}
+	tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "1", 1))
+
+	res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "rejected" || !hasRule(res.Reasons, policy.RuleProtectedFile) || !hasRule(res.Reasons, policy.RuleForbiddenPattern) {
+		t.Fatalf("result %+v", res)
+	}
+	if remoteTip(t, tr) != c {
+		t.Fatal("pushed")
+	}
+	if out := runGit(t, tr.Origin, "log", "--all", "--format=%H"); strings.Contains(out, bad) {
+		t.Fatal("the bad commit reached the remote")
+	}
+}
+
+// A replace ref on the blob of an edited file cannot show the policy clean
+// content while the push sends the real blob.
+func TestSubmitFixSeesThroughAReplacedBlob(t *testing.T) {
+	t.Parallel()
+	e, c := fixEnv(t, fixConfig())
+	tr := e.tr
+	actual := strings.Replace(brokenA, "BAD", "1 //nolint", 1)
+	tr.Write("src/a.go", actual)
+	tr.Git("replace", hashObject(t, tr, actual), hashObject(t, tr, strings.Replace(brokenA, "BAD", "1", 1)))
+	res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "rejected" || !hasRule(res.Reasons, policy.RuleForbiddenPattern) {
+		t.Fatalf("result %+v", res)
+	}
+	if remoteTip(t, tr) != c {
+		t.Fatal("pushed")
+	}
+}
+
+// regreen.yml on the base branch is read as the real object, not through a
+// replace ref that relaxes it.
+func TestGetFailureReadsTheRealBaseConfig(t *testing.T) {
+	t.Parallel()
+	e, _ := fixEnv(t, fixConfig())
+	tr := e.tr
+	actual := tr.Git("rev-parse", "main:regreen.yml")
+	relaxed := hashObject(t, tr, "checks:\n"+checkLine("lint", lintRun, "")+"policy:\n  max_attempts: 9\n")
+	tr.Git("replace", actual, relaxed)
+	if got := tr.Git("show", "main:regreen.yml"); !strings.Contains(got, "max_attempts: 9") {
+		t.Fatalf("setup: the replace does not take effect (%q)", got)
+	}
+	got, err := e.svc.GetFailure(context.Background(), "lint-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Rules.AttemptsRemaining != 3 || len(got.Rules.ForbiddenPatterns) != 1 {
+		t.Fatalf("rules %+v, want the real base config", got.Rules)
+	}
+}
+
+// A planted shallow boundary at an attempt commit would make it look like
+// the root and reset the attempts; the chain walk fails instead and nothing
+// is pushed.
+func TestSubmitFixRefusesAShallowBoundaryAtAnAttempt(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, lintOnlyConfig("3"))
+	c := tr.FailingCommit("feature")
+	f1 := secondAttempt(t, tr)
+	e := newTestEnv(t, tr)
+	e.prov.fail(c, []ci.FailedStep{failedStep("lint-1", "lint", "Run lint")}, lintLog)
+	e.prov.fail(f1, []ci.FailedStep{failedStep("lint-5", "lint", "Run lint")}, lintLog)
+	if _, err := e.svc.WaitForCI(context.Background(), f1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tr.Dir, ".git", "shallow"), []byte(f1+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr.Write("src/a.go", "package src\n\nvar x = 1\n")
+	if _, err := e.svc.SubmitFix(context.Background(), "lint-5", "fix"); err == nil {
+		t.Fatal("SubmitFix accepted a shallow boundary at an attempt")
+	}
+	if remoteTip(t, tr) != f1 {
+		t.Fatal("pushed")
+	}
+}
+
+// A violation in a fix commit that is also the final tree is reported once.
+func TestSubmitFixReportsAViolationOnce(t *testing.T) {
+	t.Parallel()
+	e, _ := fixEnv(t, fixConfig())
+	tr := e.tr
+	tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "1", 1))
+	tr.Write("secrets/key", "x\n")
+	fixTrailerCommit(tr, "fix")
+	res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, r := range res.Reasons {
+		if r.Rule == policy.RuleProtectedFile {
+			n++
+		}
+	}
+	if res.Status != "rejected" || n != 1 {
+		t.Fatalf("protected_file reported %d times: %+v", n, res)
+	}
+}
+
+func TestCommitFailureMessage(t *testing.T) {
+	t.Parallel()
+	cause := errors.New("boom")
+	before, other := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	if err := commitFailure(cause, before, before, nil); !strings.Contains(err.Error(), "nothing was committed") || !errors.Is(err, cause) {
+		t.Fatalf("undone: %v", err)
+	}
+	err := commitFailure(cause, before, other, nil)
+	if strings.Contains(err.Error(), "nothing was committed") || !strings.Contains(err.Error(), other) ||
+		!strings.Contains(err.Error(), "git reset --soft "+before) || !errors.Is(err, cause) {
+		t.Fatalf("not undone: %v", err)
+	}
+	err = commitFailure(cause, before, "", errors.New("no HEAD"))
+	if strings.Contains(err.Error(), "nothing was committed") || !strings.Contains(err.Error(), "may hold a commit") {
+		t.Fatalf("HEAD unreadable: %v", err)
 	}
 }

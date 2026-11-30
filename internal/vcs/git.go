@@ -84,10 +84,21 @@ var keptGitEnv = map[string]bool{
 
 // gitEnv returns the environment for a git child: the process environment
 // without the GIT_* variables that redirect git (GIT_DIR, GIT_WORK_TREE,
-// GIT_INDEX_FILE, GIT_EXTERNAL_DIFF, ...), then the fixed settings.
-// SSH_ASKPASS does not start with GIT_ and so is kept as it is.
+// GIT_INDEX_FILE, GIT_EXTERNAL_DIFF, GIT_REPLACE_REF_BASE, ...), then the
+// fixed settings. SSH_ASKPASS does not start with GIT_ and so is kept as it
+// is.
+//
+// Two of the fixed settings make git read the objects as they are, which is
+// what a push sends. refs/replace/* and .git/info/grafts are both
+// agent-writable and would otherwise make log, diff and cat-file report other
+// parents or other content than the real objects: GIT_NO_REPLACE_OBJECTS
+// turns replace refs off (git checks only that it is set), and
+// GIT_GRAFT_FILE points the grafts file at the null device, an empty file
+// (gitRun silences the deprecation hint reading it would print). A planted
+// .git/shallow cannot be turned off this way without breaking real shallow
+// clones; Chain fails closed on it instead.
 func gitEnv(environ []string) []string {
-	out := make([]string, 0, len(environ)+3)
+	out := make([]string, 0, len(environ)+5)
 	for _, kv := range environ {
 		key, _, _ := strings.Cut(kv, "=")
 		up := strings.ToUpper(key)
@@ -96,7 +107,8 @@ func gitEnv(environ []string) []string {
 		}
 		out = append(out, kv)
 	}
-	return append(out, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0")
+	return append(out, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0",
+		"GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE="+os.DevNull)
 }
 
 // capBuf keeps at most limit bytes and records whether more arrived. It
@@ -166,8 +178,11 @@ func (r *Repo) gitRun(ctx context.Context, stdin io.Reader, limit int64, args ..
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// --literal-pathspecs makes a path that starts with ":" plain text.
-	full := append([]string{"--literal-pathspecs", "-c", "core.quotepath=off", "-c", "core.fsmonitor=false"}, args...)
+	// --literal-pathspecs makes a path that starts with ":" plain text. The
+	// commit-graph is a cache of parents in an agent-writable file; git does
+	// not check it against the commits, so it is not used.
+	full := append([]string{"--literal-pathspecs", "-c", "core.quotepath=off", "-c", "core.fsmonitor=false",
+		"-c", "core.commitGraph=false", "-c", "advice.graftFileDeprecated=false"}, args...)
 	// The arguments are built by this package from validated values; the
 	// program name is fixed.
 	cmd := exec.CommandContext(ctx, "git", full...) //nolint:gosec // G204: fixed program, arguments validated by callers

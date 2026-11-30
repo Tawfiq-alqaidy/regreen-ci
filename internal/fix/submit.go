@@ -93,7 +93,9 @@ func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (Sub
 	}
 	sub := submission{root: fc.chain.Root, tree: tree, head: fc.head}
 	// The same work submitted again (a reply lost after a rejection) gets
-	// the same answer and is not counted twice.
+	// the same answer and is not counted twice. This also replays a
+	// rejection caused by a flaky or timed-out check: to have the checks run
+	// again, the agent must change the tree.
 	if last, ok := s.lastRejected[fc.repoKey+"\x00"+fc.commit]; ok && last.submission == sub {
 		s.log.InfoContext(ctx, "repeated submission; returning the earlier rejection", slog.String("commit", fc.commit))
 		return last.result, nil
@@ -117,7 +119,7 @@ func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (Sub
 
 	// Every commit above the failing commit is pushed too, so each is
 	// judged, not only the final tree.
-	reasons, err := s.judgeCommits(ctx, fc, commits, fc.attemptsUsed)
+	reasons, err := s.judgeCommits(ctx, fc, commits, fc.attemptsUsed, tree)
 	if err != nil {
 		return SubmitResult{}, err
 	}
@@ -170,9 +172,8 @@ func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (Sub
 		AllowEmpty: tree == headTree,
 	})
 	if err != nil {
-		return SubmitResult{}, fmt.Errorf("the fix passed every check, but committing it failed, so nothing was committed or pushed "+
-			"and no attempt was counted (if the workdir changed while submit_fix ran, leave it alone during the call); "+
-			"call submit_fix again: %w", err)
+		now, headErr := work.Head(context.WithoutCancel(ctx))
+		return SubmitResult{}, commitFailure(err, head, now, headErr)
 	}
 	if err := s.checkParent(ctx, work, hash, head); err != nil {
 		return SubmitResult{}, err
@@ -231,13 +232,45 @@ func (s *Service) fixCommits(ctx context.Context, fc *fixContext) (commits []vcs
 	return nil, false, nil
 }
 
+// commitFailure is the error for a commit that failed after every check
+// passed. It claims that nothing was committed only when HEAD is still
+// where it was: vcs.Commit undoes a commit that fails verification, but the
+// undo itself can fail, and then the workdir holds a commit nobody
+// verified.
+func commitFailure(err error, before, now string, headErr error) error {
+	switch {
+	case headErr != nil:
+		return fmt.Errorf("the fix passed every check, but committing it failed, and the workdir HEAD cannot be read (%v), "+
+			"so it may hold a commit regreen did not verify; nothing was pushed and no attempt was counted. "+
+			"Make sure HEAD is %s (git reset --soft %s), then call submit_fix again: %w", headErr, before, before, err)
+	case now != before:
+		return fmt.Errorf("the fix passed every check, but committing it failed and could not be undone: the workdir HEAD is now %s, "+
+			"a commit regreen did not verify; nothing was pushed and no attempt was counted. "+
+			"Move HEAD back with git reset --soft %s, then call submit_fix again: %w", now, before, err)
+	}
+	return fmt.Errorf("the fix passed every check, but committing it failed, so nothing was committed or pushed "+
+		"and no attempt was counted (if the workdir changed while submit_fix ran, leave it alone during the call); "+
+		"call submit_fix again: %w", err)
+}
+
 // judgeCommits applies the policy to each commit's cumulative diff from the
 // failing commit, since the push sends every one of them. A commit that
 // brings the tree back to the failing commit's is not a violation by itself.
-// Each reason names the commit it is about.
-func (s *Service) judgeCommits(ctx context.Context, fc *fixContext, commits []vcs.Commit, attemptsUsed int) ([]Reason, error) {
+// Each reason names the commit it is about. A commit whose tree is
+// finalTree is skipped: the final tree is judged on its own, and its reasons
+// would only be repeated.
+func (s *Service) judgeCommits(ctx context.Context, fc *fixContext, commits []vcs.Commit, attemptsUsed int, finalTree string) ([]Reason, error) {
 	var out []Reason
 	for _, c := range commits {
+		if finalTree != "" {
+			tree, err := fc.work.TreeOf(ctx, c.Hash)
+			if err != nil {
+				return nil, fmt.Errorf("read the tree of %s: %w", c.Hash, err)
+			}
+			if tree == finalTree {
+				continue
+			}
+		}
 		reasons, err := s.judge(ctx, fc, c.Hash, attemptsUsed)
 		if err != nil {
 			return nil, err

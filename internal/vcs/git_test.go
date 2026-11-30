@@ -2,6 +2,7 @@ package vcs
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ func TestGitEnv(t *testing.T) {
 		"GIT_SSH=ssh", "GIT_SSH_COMMAND=ssh -v", "GIT_ASKPASS=ask",
 		"GIT_CONFIG_GLOBAL=/g", "GIT_CONFIG_SYSTEM=/s", "SSH_ASKPASS=sa",
 		"GIT_TERMINAL_PROMPT=1", "LC_ALL=de_DE",
+		"GIT_REPLACE_REF_BASE=refs/evil/", "GIT_NO_REPLACE_OBJECTS=", "GIT_GRAFT_FILE=/evil/grafts",
 	}
 	got := gitEnv(in)
 	has := func(kv string) bool {
@@ -24,7 +26,7 @@ func TestGitEnv(t *testing.T) {
 		}
 		return false
 	}
-	for _, k := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_EXTERNAL_DIFF", "git_dir"} {
+	for _, k := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_EXTERNAL_DIFF", "git_dir", "GIT_REPLACE_REF_BASE"} {
 		for _, e := range got {
 			if strings.EqualFold(strings.SplitN(e, "=", 2)[0], k) {
 				t.Errorf("%s survived: %q", k, e)
@@ -38,8 +40,16 @@ func TestGitEnv(t *testing.T) {
 		}
 	}
 	// The fixed settings are last, so they win over earlier duplicates.
-	tail := got[len(got)-3:]
-	want := []string{"GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0"}
+	want := []string{"GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0",
+		"GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE=" + os.DevNull}
+	tail := got[len(got)-len(want):]
+	// The caller's own values for these never survive, so they cannot undo
+	// the fixed ones.
+	for _, e := range got[:len(got)-len(want)] {
+		if k, _, _ := strings.Cut(e, "="); k == "GIT_NO_REPLACE_OBJECTS" || k == "GIT_GRAFT_FILE" {
+			t.Errorf("inherited %q survived", e)
+		}
+	}
 	for i := range want {
 		if tail[i] != want[i] {
 			t.Errorf("tail[%d] = %q, want %q", i, tail[i], want[i])
