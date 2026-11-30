@@ -70,6 +70,12 @@ func newTestRepo(t *testing.T) *testRepo {
 	runGit(t, origin, "init", "--bare", "-q")
 	runGit(t, work, "init", "-q")
 	runGit(t, work, "remote", "add", "origin", origin)
+	// The production Commit uses the repository's own identity. The global
+	// config is empty in tests, and git only guesses an identity from the
+	// account on some machines (it does on macOS, not on a CI runner), so the
+	// test repository carries one.
+	runGit(t, work, "config", "user.name", "test")
+	runGit(t, work, "config", "user.email", "test@example.invalid")
 	tr := &testRepo{t: t, Dir: work, Origin: origin}
 	tr.Write("README.md", "hello\n")
 	tr.Commit("initial")
