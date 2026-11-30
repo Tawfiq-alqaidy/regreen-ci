@@ -35,6 +35,9 @@ const (
 	DefaultCommandTimeout = 10 * time.Minute
 )
 
+// closeWait bounds how long Close waits for the call in flight.
+const closeWait = 15 * time.Second
+
 const (
 	// defaultRemote is used when the current branch has no upstream (A10).
 	defaultRemote = "origin"
@@ -74,6 +77,9 @@ type Service struct {
 	mu  sync.Mutex
 	o   Options
 	log *slog.Logger
+	// life ends when Close is called; every call's context ends with it.
+	life     context.Context
+	stopLife context.CancelFunc
 
 	prov ci.Provider
 	// failureCommits maps repoKey+failure ID to the commit whose status
@@ -131,15 +137,65 @@ func New(o Options) (*Service, error) {
 	if o.CommandTimeout <= 0 {
 		o.CommandTimeout = DefaultCommandTimeout
 	}
+	life, stopLife := context.WithCancel(context.Background())
 	return &Service{
 		o:              o,
 		log:            o.Logger,
+		life:           life,
+		stopLife:       stopLife,
 		failureCommits: map[string]string{},
 		statuses:       map[string]ci.CommitStatus{},
 		rootFiles:      map[string][]string{},
 		submitted:      map[string]bool{},
 		lastRejected:   map[string]rejectedSubmission{},
 	}, nil
+}
+
+// Close ends the service. It cancels the call in flight, which kills its
+// command's process group, and makes every later call fail at once; then
+// it waits for the call in flight to return by taking the mutex, so that
+// nothing regreen started outlives the process. It gives up after 15
+// seconds. It is safe to call more than once and from several goroutines.
+//
+// The cancellation is needed because the MCP SDK does not cancel a running
+// tool call when the server's context ends: it waits for the call.
+func (s *Service) Close() {
+	s.closeWithin(closeWait)
+}
+
+// closeWithin is Close with its wait bounded by d. It reports whether the
+// call in flight (if any) returned in time.
+func (s *Service) closeWithin(d time.Duration) bool {
+	s.stopLife()
+	got := make(chan struct{})
+	go func() {
+		s.mu.Lock()
+		s.mu.Unlock() //nolint:staticcheck // SA2001: taking the lock is the wait
+		close(got)
+	}()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-got:
+		return true
+	case <-timer.C:
+		s.log.Warn("a tool call was still running when regreen stopped waiting for it")
+		return false
+	}
+}
+
+// callContext returns ctx, also cancelled when Close is called. Every
+// public method uses it for all its work.
+func (s *Service) callContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	if s.life.Err() != nil {
+		cancel() // closed already: fail before any work starts
+	}
+	stop := context.AfterFunc(s.life, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 type progressKey struct{}

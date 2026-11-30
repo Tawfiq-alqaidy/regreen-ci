@@ -63,6 +63,8 @@ type SubmitResult struct {
 func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (SubmitResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ctx, cancel := s.callContext(ctx)
+	defer cancel()
 
 	if sanitizeSummary(summary) == "" {
 		return SubmitResult{}, errors.New("summary is empty: describe the fix in a sentence or two")

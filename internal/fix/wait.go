@@ -45,6 +45,8 @@ type WaitResult struct {
 func (s *Service) WaitForCI(ctx context.Context, commit string) (WaitResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ctx, cancel := s.callContext(ctx)
+	defer cancel()
 
 	if commit == "" {
 		head, err := s.o.Repo.Head(ctx)

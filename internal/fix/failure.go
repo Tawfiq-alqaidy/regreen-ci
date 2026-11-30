@@ -42,6 +42,8 @@ type FailureResult struct {
 func (s *Service) GetFailure(ctx context.Context, failureID string) (FailureResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ctx, cancel := s.callContext(ctx)
+	defer cancel()
 
 	fc, err := s.resolve(ctx, failureID)
 	if err != nil {

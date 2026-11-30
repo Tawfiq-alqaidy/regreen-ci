@@ -52,6 +52,8 @@ type AutofixResult struct {
 func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ctx, cancel := s.callContext(ctx)
+	defer cancel()
 
 	if err := checkTrailerValue(failureID); err != nil {
 		return AutofixResult{}, err
@@ -245,7 +247,7 @@ func (s *Service) discard(ctx context.Context, fc *fixContext) (string, error) {
 		switch {
 		case err != nil:
 		case hash == "":
-			note = "there was nothing to set aside"
+			note = "left nothing to set aside"
 		default:
 			note = fmt.Sprintf("were set aside, not deleted, in a git stash entry of the developer's checkout named %q (stash commit %s); "+
 				"tell the developer they can get them back with git stash pop. Do not pop it yourself", message, hash)

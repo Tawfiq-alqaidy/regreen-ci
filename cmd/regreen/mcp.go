@@ -69,9 +69,20 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !ok {
 		in = io.NopCloser(stdin)
 	}
+	// On SIGINT or SIGTERM the SDK waits for a running tool call instead of
+	// cancelling it, so the service is closed as soon as ctx ends: that
+	// cancels the call (killing its command) and lets Run return.
+	stopClose := context.AfterFunc(ctx, svc.Close)
+	defer stopClose()
 	// After SIGINT or SIGTERM, Run returns the cancellation as an error;
 	// that is the normal way to stop, so it exits 0.
-	if err := mcpserver.Run(ctx, svc, resolveVersion(version, readBuildInfo), in, nopWriteCloser{stdout}, logger); err != nil && ctx.Err() == nil {
+	err = mcpserver.Run(ctx, svc, resolveVersion(version, readBuildInfo), in, nopWriteCloser{stdout}, logger)
+	stopped := ctx.Err() != nil
+	// The client may have disconnected instead: cancel and wait for any call
+	// still running, so that no check command outlives regreen.
+	stop()
+	svc.Close()
+	if err != nil && !stopped {
 		_, _ = fmt.Fprintf(stderr, "regreen mcp: %v\n", err)
 		return exitError
 	}
