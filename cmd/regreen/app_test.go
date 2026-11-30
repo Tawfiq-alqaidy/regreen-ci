@@ -28,10 +28,6 @@ func TestRun(t *testing.T) {
 		{name: "version command", args: []string{"version"}, wantCode: 0, wantStdout: "regreen dev\n"},
 		{name: "--version flag", args: []string{"--version"}, wantCode: 0, wantStdout: "regreen dev\n"},
 		{
-			name: "mcp is planned", args: []string{"mcp"}, wantCode: 1,
-			wantStderr: "regreen mcp: not implemented yet (planned for milestone M3)\n",
-		},
-		{
 			name: "verify is planned", args: []string{"verify"}, wantCode: 1,
 			wantStderr: "regreen verify: not implemented yet (planned for milestone M4)\n",
 		},
@@ -51,7 +47,7 @@ func TestRun(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			code := run(tt.args, &stdout, &stderr)
+			code := run(tt.args, strings.NewReader(""), &stdout, &stderr)
 			if code != tt.wantCode {
 				t.Errorf("exit code = %d, want %d", code, tt.wantCode)
 			}
@@ -78,7 +74,7 @@ func TestUsageListsEveryCommand(t *testing.T) {
 			t.Errorf("usage does not list planned command %q", name)
 		}
 	}
-	for _, name := range []string{"version", "help"} {
+	for _, name := range []string{"mcp", "version", "help"} {
 		if !strings.Contains(usage, "\n  "+name+" ") {
 			t.Errorf("usage does not list command %q", name)
 		}

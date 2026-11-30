@@ -20,7 +20,7 @@ Usage:
   regreen <command> [arguments]
 
 Commands:
-  mcp       Run the MCP server over stdio for a coding agent (planned)
+  mcp       Run the MCP server over stdio for a coding agent
   verify    Check a pushed change against the repository policy (for CI) (planned)
   init      Set up regreen.yml, the pre-push hook, and agent permission hints (planned)
   watch     Watch CI for manually pushed commits (planned)
@@ -39,19 +39,18 @@ var readBuildInfo = debug.ReadBuildInfo
 // the milestone that delivers it. Entries move out of this map as the
 // milestones land.
 var plannedCommands = map[string]string{
-	"mcp":    "M3",
 	"verify": "M4",
 	"init":   "M4",
 	"watch":  "M6",
 }
 
 // run executes the CLI and returns the process exit code. It takes its
-// arguments and output streams as parameters instead of reading os.Args and
+// arguments and standard streams as parameters instead of reading os.Args and
 // os.Stdout directly, so tests can call it in-process. Requested output goes
-// to stdout; every diagnostic goes to stderr, because "regreen mcp" will
-// reserve stdout for the MCP protocol. Write errors are deliberately discarded
+// to stdout; every diagnostic goes to stderr, because "regreen mcp"
+// reserves stdout for the MCP protocol. Write errors are deliberately discarded
 // (_, _ =): there is nowhere left to report a failed write to stdout or stderr.
-func run(args []string, stdout, stderr io.Writer) int {
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		_, _ = fmt.Fprint(stderr, usage)
 		return exitUsage
@@ -63,6 +62,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "version", "--version":
 		_, _ = fmt.Fprintf(stdout, "regreen %s\n", resolveVersion(version, readBuildInfo))
 		return exitOK
+	case "mcp":
+		return runMCP(args[1:], stdin, stdout, stderr)
 	default:
 		if milestone, ok := plannedCommands[cmd]; ok {
 			_, _ = fmt.Fprintf(stderr, "regreen %s: not implemented yet (planned for milestone %s)\n", cmd, milestone)
