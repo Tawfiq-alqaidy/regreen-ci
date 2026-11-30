@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/config"
-	"github.com/Tawfiq-alqaidy/regreen-ci/internal/policy"
+	"github.com/Tawfiq-alqaidy/regreen-ci/internal/judge"
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/vcs"
 )
 
@@ -280,27 +280,14 @@ func (s *Service) discarded(ctx context.Context, fc *fixContext, cause error) er
 // judge applies the full policy to the cumulative diff from the failing
 // commit to tree (decision M2) and returns every reason it is not allowed.
 // A diff too large for git or one the parser cannot read is a reason, not an
-// error.
+// error. The judgement itself is judge.Tree, shared with regreen verify.
 func (s *Service) judge(ctx context.Context, fc *fixContext, tree string, attemptsUsed int) ([]Reason, error) {
-	patch, err := fc.work.DiffTrees(ctx, fc.commit, tree)
-	if errors.Is(err, vcs.ErrDiffTooLarge) {
-		return []Reason{{Rule: policy.RuleInvalidDiff, Message: fmt.Sprintf("the diff is larger than %d bytes", vcs.MaxDiffBytes)}}, nil
-	}
+	verdict, err := judge.Tree(ctx, fc.work, fc.commit, tree, fc.cfg.Policy, fc.errorFiles, attemptsUsed)
 	if err != nil {
-		return nil, fmt.Errorf("diff the fix: %w", err)
+		return nil, err
 	}
-	diff, err := policy.ParseUnifiedDiff(patch)
-	if err != nil {
-		return []Reason{{Rule: policy.RuleInvalidDiff, Message: err.Error()}}, nil
-	}
-	v := policy.Evaluate(policy.Input{
-		Diff:         diff,
-		Rules:        fc.cfg.Policy,
-		ErrorFiles:   fc.errorFiles,
-		AttemptsUsed: attemptsUsed,
-	})
-	reasons := make([]Reason, 0, len(v.Reasons))
-	for _, r := range v.Reasons {
+	reasons := make([]Reason, 0, len(verdict))
+	for _, r := range verdict {
 		reasons = append(reasons, Reason(r))
 	}
 	return reasons, nil

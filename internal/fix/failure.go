@@ -7,10 +7,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/ci"
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/config"
-	"github.com/Tawfiq-alqaidy/regreen-ci/internal/failure"
+	"github.com/Tawfiq-alqaidy/regreen-ci/internal/judge"
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/policy"
 )
 
@@ -122,47 +123,39 @@ func failureMessage(r FailureResult) string {
 // branch can change only Fixable/Check there, not the files), so a restart is
 // what picks up anything else. A root whose CI
 // is not a failure, or any provider error, is an error: the scope is never
-// guessed.
+// guessed. The files themselves come from judge.ErrorFiles, shared with
+// regreen verify; this method adds the caches and the WaitBudget bound.
 func (s *Service) rootErrorFiles(ctx context.Context, prov ci.Provider, t target, root string, cfg *config.Repo, known map[string]struct{}) ([]string, error) {
 	cacheKey := t.key + "\x00" + root
 	if files, ok := s.rootFiles[cacheKey]; ok {
 		return files, nil
 	}
-	// A status WaitForCI saw in this process is reused; otherwise ask.
-	st, ok := s.statuses[cacheKey]
-	if !ok {
-		sctx, cancel := context.WithTimeout(ctx, s.o.WaitBudget)
-		var err error
-		st, err = prov.CommitStatus(sctx, t.ciRepo, root)
-		cancel()
-		if err != nil {
-			return nil, fmt.Errorf("read the CI status of the original commit %s: %w", root, err)
-		}
-		if st.Commit != root {
-			return nil, fmt.Errorf("the provider answered for commit %s, not %s", st.Commit, root)
-		}
+	// A status WaitForCI saw in this process is reused; otherwise
+	// judge.ErrorFiles asks.
+	var status *ci.CommitStatus
+	if st, ok := s.statuses[cacheKey]; ok {
+		status = &st
 	}
-	if st.Status != ci.StatusFailure || len(st.Failed) == 0 {
-		return nil, fmt.Errorf("CI on the original commit %s is %q, not a failure; cannot tell which files a fix may edit", root, st.Status)
+	files, err := judge.ErrorFiles(ctx, budgetedStatus{prov, s.o.WaitBudget}, t.ciRepo, root, status, cfg.Checks, known)
+	if err != nil {
+		return nil, err
 	}
-	set := map[string]struct{}{}
-	for _, step := range st.Failed {
-		sl, err := prov.FailureLog(ctx, t.ciRepo, step.ID)
-		if err != nil {
-			return nil, fmt.Errorf("read a failed step of the original commit %s: %w", root, err)
-		}
-		if sl.Commit != "" && sl.Commit != root {
-			return nil, fmt.Errorf("a failed step of %s resolves to commit %s", root, sl.Commit)
-		}
-		for _, f := range failure.Build(sl, cfg.Checks, known, failure.DefaultLimits()).Files {
-			set[f] = struct{}{}
-		}
-	}
-	files := make([]string, 0, len(set))
-	for f := range set {
-		files = append(files, f)
-	}
-	slices.Sort(files)
 	s.rootFiles[cacheKey] = files
 	return files, nil
+}
+
+// budgetedStatus bounds each CommitStatus call by budget and passes every
+// other call through unchanged. Only the status call has this bound: the
+// failed steps' logs are read under the tool call's own context, as they were
+// before the judgement moved to judge.ErrorFiles.
+type budgetedStatus struct {
+	ci.Provider
+	budget time.Duration
+}
+
+// CommitStatus asks the provider with a context that ends after the budget.
+func (b budgetedStatus) CommitStatus(ctx context.Context, repo ci.Repo, commit string) (ci.CommitStatus, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.budget)
+	defer cancel()
+	return b.Provider.CommitStatus(ctx, repo, commit)
 }
