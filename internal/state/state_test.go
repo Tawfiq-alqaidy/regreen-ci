@@ -476,3 +476,60 @@ func TestAddRejectionConcurrent(t *testing.T) {
 		t.Fatalf("Rejections = %d, %v; want 50", n, err)
 	}
 }
+
+// A state directory deleted while the store is in use (by the agent, or by
+// a developer cleaning up) is created again, with mode 0700, on the next
+// write, so tool calls keep working without a restart.
+func TestWriteRecreatesDeletedDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "a", "state")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Claim("r", "c1", Claim{Remote: "origin"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Dir(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Claim("r", "c2", Claim{Remote: "origin"}); err != nil {
+		t.Fatalf("Claim after the directory was deleted: %v", err)
+	}
+	if _, ok, err := s.Lookup("r", "c2"); err != nil || !ok {
+		t.Fatalf("Lookup = %v, %v", ok, err)
+	}
+	if _, ok, _ := s.Lookup("r", "c1"); ok {
+		t.Fatal("a claim from the deleted file came back")
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o700 {
+		t.Fatalf("dir mode = %v, want 0700", fi.Mode().Perm())
+	}
+}
+
+// When the deleted directory's place is now inside a git working tree, the
+// write is refused and nothing is created, as Open would refuse it.
+func TestWriteRefusesRecreatingInsideGitTree(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "sub", "state")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err = s.Claim("r", "c", Claim{Remote: "origin"})
+	if err == nil || !strings.Contains(err.Error(), "outside the repository") {
+		t.Fatalf("err = %v, want the outside-the-repository refusal", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, "sub")); !os.IsNotExist(statErr) {
+		t.Fatal("a directory was created inside the repository")
+	}
+}

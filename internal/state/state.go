@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -102,14 +103,22 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve state directory: %w", err)
 	}
-	resolved := resolveExisting(abs)
-	if root, found := findGit(resolved); found {
-		return nil, fmt.Errorf("state must live outside the repository: %s is inside the git working tree rooted at %s (set REGREEN_STATE_DIR to use another location)", dir, root)
-	}
-	if err := os.MkdirAll(abs, 0o700); err != nil {
-		return nil, fmt.Errorf("create state directory: %w", err)
+	if err := makeDir(abs, dir); err != nil {
+		return nil, err
 	}
 	return &Store{path: filepath.Join(abs, fileName), now: time.Now}, nil
+}
+
+// makeDir creates the state directory abs (named shown in errors) with mode
+// 0700, after checking that it is not inside a git working tree.
+func makeDir(abs, shown string) error {
+	if root, found := findGit(resolveExisting(abs)); found {
+		return fmt.Errorf("state must live outside the repository: %s is inside the git working tree rooted at %s (set REGREEN_STATE_DIR to use another location)", shown, root)
+	}
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return fmt.Errorf("create state directory: %w", err)
+	}
+	return nil
 }
 
 // resolveExisting resolves symlinks in the longest existing prefix of p and
@@ -311,7 +320,16 @@ func (s *Store) write(st fileState) error {
 	if err != nil {
 		return fmt.Errorf("encode state: %w", err)
 	}
-	f, err := os.CreateTemp(filepath.Dir(s.path), fileName+".tmp-*") // created 0600
+	// The directory may have been deleted since Open (the agent can do
+	// that); it is created again, with the same check Open made, rather
+	// than failing every write until the server restarts.
+	dir := filepath.Dir(s.path)
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		if err := makeDir(dir, dir); err != nil {
+			return err
+		}
+	}
+	f, err := os.CreateTemp(dir, fileName+".tmp-*") // created 0600
 	if err != nil {
 		return fmt.Errorf("write state: %w", err)
 	}
