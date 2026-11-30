@@ -54,10 +54,10 @@ func Tree(ctx context.Context, repo *vcs.Repo, base, tree string, rules policy.R
 // any regreen fix; only its CI counts, so a later attempt's log cannot widen
 // the edit scope.
 //
-// status is root's CI status when the caller already has it; it is then
-// trusted as given and the provider is not asked. When status is nil the
-// provider is asked, and an answer for another commit is an error. A root
-// whose CI is not a failure, any provider error, or a failed step that
+// status is root's CI status when the caller already has it; the provider
+// is then not asked for it. When status is nil the provider is asked. Either
+// way a status for another commit is an error. A root whose CI is not a
+// failure or names no failed step, any provider error, or a failed step that
 // resolves to another commit is an error: the scope is never guessed.
 func ErrorFiles(ctx context.Context, prov ci.Provider, repo ci.Repo, root string, status *ci.CommitStatus, checks []config.Check, known map[string]struct{}) ([]string, error) {
 	var st ci.CommitStatus
@@ -69,12 +69,17 @@ func ErrorFiles(ctx context.Context, prov ci.Provider, repo ci.Repo, root string
 		if err != nil {
 			return nil, fmt.Errorf("read the CI status of the original commit %s: %w", root, err)
 		}
-		if st.Commit != root {
-			return nil, fmt.Errorf("the provider answered for commit %s, not %s", st.Commit, root)
-		}
 	}
-	if st.Status != ci.StatusFailure || len(st.Failed) == 0 {
+	// A given status is checked too: the caller may have cached it from
+	// anywhere, and the scope must come from root's own CI.
+	if st.Commit != root {
+		return nil, fmt.Errorf("the provider answered for commit %q, not %s", st.Commit, root)
+	}
+	if st.Status != ci.StatusFailure {
 		return nil, fmt.Errorf("CI on the original commit %s is %q, not a failure; cannot tell which files a fix may edit", root, st.Status)
+	}
+	if len(st.Failed) == 0 {
+		return nil, fmt.Errorf("CI on the original commit %s failed without naming a failed step; cannot tell which files a fix may edit", root)
 	}
 	set := map[string]struct{}{}
 	for _, step := range st.Failed {
@@ -83,7 +88,7 @@ func ErrorFiles(ctx context.Context, prov ci.Provider, repo ci.Repo, root string
 			return nil, fmt.Errorf("read a failed step of the original commit %s: %w", root, err)
 		}
 		if sl.Commit != "" && sl.Commit != root {
-			return nil, fmt.Errorf("a failed step of %s resolves to commit %s", root, sl.Commit)
+			return nil, fmt.Errorf("a failed step of %s resolves to commit %q", root, sl.Commit)
 		}
 		for _, f := range failure.Build(sl, checks, known, failure.DefaultLimits()).Files {
 			set[f] = struct{}{}

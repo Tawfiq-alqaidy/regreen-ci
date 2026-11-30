@@ -367,18 +367,23 @@ func TestErrorFilesRefuses(t *testing.T) {
 			return &ci.CommitStatus{Status: ci.StatusSuccess, Commit: root}
 		}, want: `CI on the original commit ` + root + ` is "success", not a failure; cannot tell which files a fix may edit`},
 		{name: "failure without steps", setup: func(p *fakeProvider) { p.status.Failed = nil },
-			want: `CI on the original commit ` + root + ` is "failure", not a failure; cannot tell which files a fix may edit`},
+			want: "CI on the original commit " + root + " failed without naming a failed step; cannot tell which files a fix may edit"},
 		{name: "status error", setup: func(p *fakeProvider) { p.statusErr = errors.New("boom") },
 			want: "read the CI status of the original commit " + root + ": boom"},
 		{name: "status of another commit", setup: func(p *fakeProvider) { p.status.Commit = other },
-			want: "the provider answered for commit " + other + ", not " + root},
+			want: `the provider answered for commit "` + other + `", not ` + root},
+		{name: "given status of another commit", status: func(p *fakeProvider) *ci.CommitStatus {
+			st := p.status
+			st.Commit = other
+			return &st
+		}, want: `the provider answered for commit "` + other + `", not ` + root},
 		{name: "log error", setup: func(p *fakeProvider) { p.logErrs["step-1"] = errors.New("boom") },
 			want: "read a failed step of the original commit " + root + ": boom"},
 		{name: "step of another commit", setup: func(p *fakeProvider) {
 			sl := p.logs["step-1"]
 			sl.Commit = other
 			p.logs["step-1"] = sl
-		}, want: "a failed step of " + root + " resolves to commit " + other},
+		}, want: "a failed step of " + root + ` resolves to commit "` + other + `"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
