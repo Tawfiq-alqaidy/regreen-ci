@@ -242,3 +242,5 @@ An invalid file is reported like this, where `<path>` stands for the file's full
 <path>: agent: "gemini" must be one of claude-code, codex, other
 <path>: watch.delivery: "loud" must be one of notify, session, headless
 ```
+
+`regreen init` does not stop on an invalid user config: it warns on stderr and goes on without it. An `agent` value it does not know (such as `gemini` above) is treated as `other`, with a warning that says so, so `init` writes no agent files and prints the hint for other agents.

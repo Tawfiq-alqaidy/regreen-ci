@@ -693,7 +693,7 @@ Each entry records what was decided, the alternatives, and why. Newest entries g
 
 ## D87. Where `verify` finds the head and the repository
 
-- **Date:** 2026-11-30 (M4; assumption A6)
+- **Date:** 2026-11-30 (M4; assumption A6; amended in the final wave: `GITHUB_REPOSITORY` is read only under `GITHUB_ACTIONS=true`, and the repository is worked out only when a fix commit is judged, D101)
 - **Decision:** Without `--head`, `verify` reads `pull_request.head.sha` from the GitHub event file when `GITHUB_ACTIONS=true` (only that field is decoded, from at most 4 MiB), else `GITHUB_SHA` under the same condition (D96), else `HEAD`. Every value must be a full lower-case hex commit that exists. The CI repository is `--repo`, else `GITHUB_REPOSITORY` (on github.com), else the configured remote's URL; in `--pre-push` mode the URL argument git passes is never used or printed.
 - **Alternatives:** Always `HEAD`; `GITHUB_SHA` always.
 - **Why:** On a `pull_request` event `GITHUB_SHA` is a merge commit GitHub made, not a commit the pusher made, and it is not where fix commits sit. The event file holds text the pusher controls (title, body), so it is read narrowly.
@@ -702,7 +702,7 @@ Each entry records what was decided, the alternatives, and why. Newest entries g
 ## D88. Where `init` installs the pre-push hook
 
 - **Date:** 2026-11-30 (M4; assumption A7)
-- **Decision:** `init` writes `pre-push` into the repository's own hooks directory only when `core.hooksPath` is unset, the hooks directory is the git directory's `hooks` and not a symlink, and no hook is there or the one there is byte-equal to a script `init` wrote (D95). Otherwise it prints the line to add: `regreen verify --pre-push "$1" "$2" || exit 1`. The hook runs `regreen` from `PATH`, hands git's stdin straight to it with `exec`, and blocks the push when `regreen` is missing. `init` never edits `.git/config`.
+- **Decision:** `init` writes `pre-push` into the repository's own hooks directory only when `core.hooksPath` is unset, the hooks directory is the git directory's `hooks` and not a symlink, and no hook is there or the one there is byte-equal to a script `init` wrote (D92). Otherwise it prints the line to add: `regreen verify --pre-push "$1" "$2" || exit 1`. The hook runs `regreen` from `PATH`, hands git's stdin straight to it with `exec`, and blocks the push when `regreen` is missing. `init` never edits `.git/config`.
 - **Alternatives:** Set `core.hooksPath`; chain to an existing hook automatically.
 - **Why:** Hook managers (husky, lefthook, pre-commit) own `core.hooksPath` and their own scripts; writing into them would be overwritten or would break them. A hook that silently passed without `regreen` would look like protection and be none.
 - **Cost if wrong:** Projects with a hook manager must add the line themselves. A developer without `regreen` on `PATH` cannot push until they install it or delete the hook.
@@ -757,7 +757,7 @@ Each entry records what was decided, the alternatives, and why. Newest entries g
 
 ## D95. The agent configuration files are protected through the template, not the hardcoded list
 
-- **Date:** 2026-11-30 (M4, pre-flight ruling; assumption A8)
+- **Date:** 2026-11-30 (M4, pre-flight ruling; assumption A8; the patterns were widened by D104)
 - **Decision:** `.claude/settings.json`, `.codex/rules/**` and `.mcp.json` are added to `protected_files` in the `regreen.yml` template that `init` writes, not to the hardcoded always-protected list in `internal/policy`.
 - **Alternatives:** Extend the hardcoded list.
 - **Why:** The hardcoded list is a decided M1 interface (D16) of paths that are about regreen and CI themselves; agent file names belong to vendors and change.
@@ -769,7 +769,7 @@ Each entry records what was decided, the alternatives, and why. Newest entries g
 - **Decision:** The first line of a failing verdict stays `regreen verify: FAIL: <message>`, as `verify.Text` writes it (the plan said `FAILED`). `GITHUB_SHA` and the event file are read only when `GITHUB_ACTIONS=true`; anywhere else the default head is `HEAD`.
 - **Alternatives:** Change `verify.Text`; read `GITHUB_SHA` whenever it is set.
 - **Why:** `verify.Text` is the one report format, and CI and the hook decide by the exit status, not the text. A stray `GITHUB_SHA` in a developer's shell should not change what is checked.
-- **Cost if wrong:** None known. The `--head` help text still says `GITHUB_SHA` is consulted without saying "in GitHub Actions"; that wording fix is deferred to the final wave.
+- **Cost if wrong:** None known. (The `--head` help text now says `GITHUB_SHA` is used only in GitHub Actions; fixed in the final wave.)
 
 ## D97. `remote.<name>.uploadpack` and `receivepack` stay in force like `core.sshCommand`
 
@@ -797,8 +797,48 @@ Each entry records what was decided, the alternatives, and why. Newest entries g
 
 ## D100. The pre-push hook scenarios run a stand-in `regreen`
 
-- **Date:** 2026-11-30 (M4, end-to-end tests)
+- **Date:** 2026-11-30 (M4, end-to-end tests; amended by D102: the stand-in now calls `verify.PrePush`, so only flag handling, the CI provider and the CI repository name are stand-ins)
 - **Decision:** The end-to-end scenarios that need git to run the installed pre-push hook put a copy of the test binary on `PATH` under the name `regreen`. Started under that name, it follows `cmd/regreen`'s `--pre-push` path (parse the refs on stdin, require a configured remote, `verify.Run` per ref that is not a delete, `verify.Text`, exit 1 on any failure) with the scenario's fake CI read from a file in the git directory. Git, the hook script `setup.Run` installs, `verify.ParsePrePush`, `verify.Run` and the policy are real. The scenarios are skipped on Windows. Every other M4 scenario calls `verify.Run` directly in a fresh clone of the remote.
 - **Alternatives:** Build the real binary with `go build` (it only talks to GitHub, and tests never touch the network); add a test-only flag or environment variable to the real binary.
 - **Why:** The real binary has no way to point it at a fake CI, and adding one would put a provider override in a security tool. The test binary already acts as helper commands (M3), so this adds no build step.
 - **Cost if wrong:** The CLI wrapper in the hook scenarios is a copy, so a bug in `cmd/regreen`'s `--pre-push` handling is caught only by `cmd/regreen`'s own tests. The hook scenarios have not run on Windows.
+
+## D101. The hook without a protected base passes only a history with no fix commit
+
+- **Date:** 2026-11-30 (M4, final fix wave)
+- **Decision:** In `--pre-push` mode, when there is no base branch to read the policy from, because the hook's remote argument is not a configured remote (git passes the URL for `git push <url>`) or the remote has no usable default branch (empty, `HEAD` on a missing branch, `HEAD` not a branch: `vcs.ErrNoDefaultBranch`), a pushed ref passes only if no commit reachable from it carries a `Regreen-Fix` trailer (`vcs.HistoryHasFix`, every parent followed, at most 100,000 commits). With one, the push is refused and the message says to push fix commits to a configured remote that has a default branch. Over the bound, or in a shallow clone, it fails closed. A remote that cannot be reached is still an error. Deletes and empty pushes pass without contacting anything, and the CI repository and provider are asked for only when a fix commit is judged.
+- **Alternatives:** Keep failing closed whenever the base cannot be found (the M4 behaviour); judge against the ref's old remote tip; pass every push without a base.
+- **Why:** A hook that blocks ordinary pushes to a new repository or a URL teaches developers `--no-verify`, which then also skips it for fix commits. The old remote tip is written by the pusher (D82). Passing fix commits without a base would let them through unjudged.
+- **Cost if wrong:** A push of fix commits to a brand-new empty remote is refused until that remote has a default branch, and because the whole history counts, a project that has merged regreen fixes cannot push its history to a new repository or a URL through the hook at all (a person must use `--no-verify`). The hook is a local safeguard either way; CI is the check that counts.
+
+## D102. The pre-push flow lives in `verify.PrePush`
+
+- **Date:** 2026-11-30 (M4, final fix wave)
+- **Decision:** `verify.PrePush(ctx, opts, remoteArg, stdin, stdout)` is the whole hook flow: parse the refs, skip deletes, decide the base per D101, run `verify.Run` per ref, print each report after a line naming the ref (quoted), and return ok only when every ref passed; an error on one ref does not stop the others, and is returned joined with the others, each naming its ref. `cmd/regreen` and the end-to-end stand-in both call it; the stand-in keeps only the fake CI provider and the CI repository name.
+- **Alternatives:** Keep the loop in `cmd/regreen` and a copy in the stand-in (the M4 state).
+- **Why:** The copy had already drifted from the command exactly where the hook's bugs were, so the end-to-end hook scenarios were not testing the code users run.
+- **Cost if wrong:** None known.
+
+## D103. A pull request can rewrite the `verify` job; CODEOWNERS review of `.github/` is load-bearing
+
+- **Date:** 2026-11-30 (M4, final fix wave)
+- **Decision:** The documents state that on `pull_request` GitHub runs the workflow file as the pull request has it, so a pull request can keep a job named `regreen verify` and change what it runs, and branch protection then sees a green check; and that a plain commit doing so carries no `Regreen-Fix` trailer and is not judged (D79). CODEOWNERS on `/.github/` with required code-owner review (and stale approvals dismissed) is what stops it, and is described as required. `.github/**` is protected for fix commits; for every other commit the protection is CODEOWNERS and review. Two stronger options are described and marked untested: a ruleset that requires a workflow from a ref the pull request does not edit, and `pull_request_target` with a pinned regreen that never builds or runs pull-request code. This repository keeps the `pull_request` form.
+- **Alternatives:** Implement and recommend one of the stronger options now.
+- **Why:** Neither option has been tried; the ruleset form depends on the plan, and `pull_request_target` is dangerous if the job ever runs pull-request code. This repository's job is a self-test that runs the pull request's own build (D98), and its single maintainer reviews every pull request, workflow changes included.
+- **Cost if wrong:** Projects that skip CODEOWNERS get a check a pull request can neuter.
+
+## D104. The template and this repository protect `.claude/**` and `.codex/**` whole
+
+- **Date:** 2026-11-30 (M4, final fix wave; widens D95)
+- **Decision:** The `regreen.yml` template `init` writes, and this repository's own `regreen.yml`, list `.claude/**`, `.codex/**` and `.mcp.json` in `protected_files`, instead of only `.claude/settings.json` and `.codex/rules/**`. Separately, an agent name in the user config that `init` does not know is treated as `other`, with a warning on stderr (`config.UnknownAgentError`), instead of the whole user config being ignored.
+- **Alternatives:** Keep protecting only the permission files.
+- **Why:** Hooks, commands, skills and other files under those directories can run commands or steer the agent, so a fix that edits them changes what the agent does next.
+- **Cost if wrong:** A fix can never touch any file under those directories, even a harmless one; a project that wants that must narrow the patterns in a reviewed change to its `regreen.yml`.
+
+## D105. The derivation of a fix commit's base and attempt count is duplicated, and deferred
+
+- **Date:** 2026-11-30 (M4, final fix wave)
+- **Decision:** The code that works out which commit a fix is judged against and how many attempts lie below it exists twice, in `internal/fix` (for `submit_fix`) and in `internal/verify`. Both follow D84, and the end-to-end tests compare their verdicts. Moving it into `internal/judge` is recommended for a later milestone.
+- **Alternatives:** Move it now.
+- **Why:** Moving it would touch the reviewed core of `submit_fix` in the last fix wave of the milestone.
+- **Cost if wrong:** The two could drift in a later change; the agreement tests catch drift only in the cases they cover.

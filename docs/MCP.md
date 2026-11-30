@@ -205,7 +205,7 @@ Diagnostics go to the server's stderr, which most clients write to their own log
 ## Known limits
 
 - Fixes follow the rules; they are not proven correct. Review them.
-- The agent can bypass the tools with plain `git push`. `regreen init`'s agent rule and pre-push hook make that harder locally; `regreen verify` as a required CI check catches every regreen fix commit that breaks the rules however it was pushed ([ENFORCEMENT.md](ENFORCEMENT.md)). A commit without the `Regreen-Fix` trailer is not judged by `verify` and resets the attempt count; review catches those.
+- The agent can bypass the tools with plain `git push`. `regreen init`'s agent rule and pre-push hook make that harder locally; `regreen verify` as a required CI check catches every regreen fix commit that breaks the rules however it was pushed, as long as a code owner reviews changes to `.github/` (a pull request can edit the workflow that runs the check; [ENFORCEMENT.md](ENFORCEMENT.md)). A commit without the `Regreen-Fix` trailer is not judged by `verify` and resets the attempt count; review catches those.
 - regreen asks the remote for its branches (`git ls-remote --heads`) on every tool call, so rewriting local remote-tracking refs no longer moves a fix to another branch. The remote's URL and transport settings still come from `.git/config`, which the agent can write.
 - One server per repository: two regreen servers on the same repository do not wait for each other.
 - While a tool call runs in your own checkout, edits you make there are judged and pushed with the fix (see above).

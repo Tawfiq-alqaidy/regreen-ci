@@ -23,7 +23,7 @@ Early development. Milestones M0 to M2 are done; M3 and M4 are built, pending re
 - **Never trust the agent.** The only truth is the git diff and the result of re-running the check.
 - **Deterministic first, agent second.** If the project's own autofix command resolves the failure, no agent is involved.
 - **Language-agnostic core.** Projects declare check and fix commands in config. Languages are supported through presets, not Go code.
-- **The final guarantee lives where the agent cannot edit it:** a CI check plus branch protection.
+- **The final guarantee lives off the developer's machine:** a CI check plus branch protection, and a code owner's review of `.github/`, because a pull request can edit the workflow that runs the check.
 - **A human approves what reaches the main branch.** regreen never merges.
 
 These controls guarantee that a fix follows the rules, not that it is logically correct. Human review before merge is part of the design.
@@ -57,7 +57,7 @@ The MCP tools run next to an agent that can also run `git push` itself, so they 
 regreen init --agent claude-code     # or codex, or other
 ```
 
-writes a `regreen.yml` template, a pre-push hook that runs `regreen verify`, and a rule that makes the agent ask before a direct push. Those are local and can be bypassed. The guarantee is `regreen verify` as a required CI check, with branch protection and CODEOWNERS; it judges every regreen fix commit of a pull request against the default branch's `regreen.yml`. Ordinary commits are left to human review. [docs/ENFORCEMENT.md](docs/ENFORCEMENT.md) has the CI job, the exact branch-protection settings, a CODEOWNERS example, and what each layer does not stop. This repository runs `regreen verify` on its own pull requests.
+writes a `regreen.yml` template, a pre-push hook that runs `regreen verify`, and a rule that makes the agent ask before a direct push. Those are local and can be bypassed. The guarantee is `regreen verify` as a required CI check, with branch protection and CODEOWNERS; it judges every regreen fix commit of a pull request against the default branch's `regreen.yml`. Ordinary commits are left to human review. The CODEOWNERS review of `.github/` is not optional: on `pull_request` GitHub runs the workflow as the pull request has it, so a pull request could keep a job named `regreen verify` and change what it runs. [docs/ENFORCEMENT.md](docs/ENFORCEMENT.md) has the CI job, the exact branch-protection settings, a CODEOWNERS example, and what each layer does not stop. This repository runs `regreen verify` on its own pull requests.
 
 ## Documentation
 
