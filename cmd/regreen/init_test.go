@@ -140,3 +140,23 @@ func userConfigPathForTest() (string, error) {
 	}
 	return filepath.Join(dir, "regreen", "config.yml"), nil
 }
+
+// Every skipped item says so, including the ones that name no file.
+func TestInitPrintsSkipped(t *testing.T) {
+	dir := initRepo(t)
+	if out, err := exec.Command("git", "-C", dir, "config", "core.hooksPath", ".githooks").CombinedOutput(); err != nil { //nolint:gosec // G204: test runs git in its own temp directory
+		t.Fatalf("git config: %v\n%s", err, out)
+	}
+	code, stdout, stderr := runInitCmd("--agent", "other")
+	if code != exitOK || stderr != "" {
+		t.Fatalf("code %d, stderr %q", code, stderr)
+	}
+	for _, line := range strings.Split(stdout, "\n") {
+		if (strings.Contains(line, "core.hooksPath") || strings.Contains(line, "submit_fix")) && !strings.HasPrefix(line, "skipped: ") {
+			t.Errorf("line does not start with skipped: %q", line)
+		}
+	}
+	if !strings.Contains(stdout, "standard input") {
+		t.Errorf("stdout lacks the stdin warning:\n%s", stdout)
+	}
+}

@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"unicode/utf8"
 )
 
 const (
@@ -38,6 +40,10 @@ prefix_rule(
 )
 `
 
+// knownCodexRules lists every rules file init has written, current first;
+// like the hook, only an exact copy is ever replaced.
+var knownCodexRules = []string{codexRules}
+
 // writeCodexRules creates the Codex rules file, replaces one it wrote before,
 // and leaves any other file alone.
 func writeCodexRules(root string) (Action, error) {
@@ -56,9 +62,9 @@ func writeCodexRules(root string) (Action, error) {
 		if err != nil {
 			return Action{}, err
 		}
-		if !ok || !hasLine(old, codexMarker) {
+		if !ok || !slices.Contains(knownCodexRules, string(old)) {
 			act.Status = "skipped"
-			act.Note = "the file already exists and was not written by regreen; add a prefix_rule that makes Codex ask before git push yourself"
+			act.Note = "the file already exists and is not a version regreen wrote; add a prefix_rule that makes Codex ask before git push yourself"
 			return act, nil
 		}
 		if string(old) == codexRules {
@@ -154,6 +160,14 @@ func find(ms []member, key string) int {
 	return -1
 }
 
+func rawSlices(items []json.RawMessage) [][]byte {
+	out := make([][]byte, len(items))
+	for i, it := range items {
+		out[i] = it
+	}
+	return out
+}
+
 // listHas reports whether a JSON array holds the string s or alt.
 func listHas(items []json.RawMessage, s, alt string) bool {
 	for _, it := range items {
@@ -187,6 +201,9 @@ func parseArray(raw json.RawMessage) ([]json.RawMessage, bool) {
 // top level and inside permissions; every other value is carried over
 // unparsed and is only re-indented.
 func mergeClaude(data []byte) (out []byte, note string, skip bool) {
+	if !utf8.Valid(data) {
+		return nil, fmt.Sprintf("not valid UTF-8; add %q to permissions.ask yourself", claudeRule), true
+	}
 	top, err := parseObject(data)
 	if err != nil {
 		return nil, fmt.Sprintf("not valid JSON settings (%v); add %q to permissions.ask yourself", err, claudeRule), true
@@ -206,16 +223,25 @@ func mergeClaude(data []byte) (out []byte, note string, skip bool) {
 			return nil, fmt.Sprintf("permissions.ask is not a list; add %q to it yourself", claudeRule), true
 		}
 	}
+	for _, key := range []string{"deny", "allow"} {
+		if i := find(perms, key); i >= 0 {
+			if _, ok := parseArray(perms[i].val); !ok {
+				return nil, fmt.Sprintf("permissions.%s is not a list; add %q to permissions.ask yourself", key, claudeRule), true
+			}
+		}
+	}
 	if di := find(perms, "deny"); di >= 0 {
-		if deny, ok := parseArray(perms[di].val); ok && listHas(deny, claudeRule, claudeRuleColon) {
+		if deny, _ := parseArray(perms[di].val); listHas(deny, claudeRule, claudeRuleColon) {
 			return nil, "permissions.deny already has a git push rule, which is stricter; nothing added", false
 		}
 	}
 	if listHas(asks, claudeRule, claudeRuleColon) {
 		return nil, "", false
 	}
+	// Built from the raw items, never re-marshalled, so the bytes of the
+	// existing rules stay as they were.
 	asks = append(asks, jsonString(claudeRule))
-	askVal, _ := json.Marshal(asks)
+	askVal := bytes.Join([][]byte{[]byte("["), bytes.Join(rawSlices(asks), []byte(",")), []byte("]")}, nil)
 	if ai >= 0 {
 		perms[ai].val = askVal
 	} else {

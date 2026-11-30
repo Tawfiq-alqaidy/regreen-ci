@@ -201,16 +201,67 @@ func TestExistingForeignHookIsKept(t *testing.T) {
 	}
 }
 
-func TestOwnOldHookIsReplaced(t *testing.T) {
+func TestOwnKnownHookIsReplaced(t *testing.T) {
+	old := "#!/bin/sh\n# regreen pre-push hook v1\necho old\n"
+	knownHooks = append(knownHooks, old)
+	t.Cleanup(func() { knownHooks = knownHooks[:len(knownHooks)-1] })
 	repo := newRepo(t)
 	hook := filepath.Join(repo.Dir(), ".git", "hooks", "pre-push")
-	write(t, hook, "#!/bin/sh\n# regreen pre-push hook v1\necho old\n")
+	write(t, hook, old)
 	res := mustRun(t, Options{Repo: repo})
 	if a := action(t, res, ".git/hooks/pre-push"); a.Status != "updated" {
 		t.Errorf("action = %+v", a)
 	}
-	if !strings.Contains(read(t, hook), "regreen verify --pre-push") {
+	if read(t, hook) != hookScript {
 		t.Error("hook not replaced")
+	}
+}
+
+// A marker line proves nothing: an extended hook or a foreign hook that
+// quotes the marker must be left byte for byte as it is.
+func TestHookWithMarkerButNotOursIsKept(t *testing.T) {
+	for name, content := range map[string]string{
+		"extended":  hookScript + "echo extra\n",
+		"quoted":    "#!/bin/sh\n# mine, see \"# regreen pre-push hook v1\"\n",
+		"marker":    "#!/bin/sh\n# regreen pre-push hook v1\necho old\n",
+		"crlf copy": strings.ReplaceAll(hookScript, "\n", "\r\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo := newRepo(t)
+			hook := filepath.Join(repo.Dir(), ".git", "hooks", "pre-push")
+			write(t, hook, content)
+			res := mustRun(t, Options{Repo: repo})
+			a := action(t, res, ".git/hooks/pre-push")
+			if a.Status != "skipped" || !strings.Contains(a.Note, "standard input") {
+				t.Errorf("action = %+v", a)
+			}
+			if read(t, hook) != content {
+				t.Error("hook rewritten")
+			}
+		})
+	}
+}
+
+func TestSymlinkedHooksDirectoryIsSkipped(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	repo := newRepo(t)
+	target := t.TempDir()
+	hooks := filepath.Join(repo.Dir(), ".git", "hooks")
+	if err := os.RemoveAll(hooks); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, hooks); err != nil {
+		t.Fatal(err)
+	}
+	res := mustRun(t, Options{Repo: repo})
+	a := action(t, res, ".git/hooks/pre-push")
+	if a.Status != "skipped" || !strings.Contains(a.Note, "symlink") || !strings.Contains(a.Note, "regreen verify --pre-push") {
+		t.Errorf("action = %+v", a)
+	}
+	if entries, _ := os.ReadDir(target); len(entries) != 0 {
+		t.Errorf("wrote through the symlink: %v", entries)
 	}
 }
 
@@ -225,7 +276,7 @@ func TestCustomHooksPathIsSkipped(t *testing.T) {
 			hook = a
 		}
 	}
-	if hook.Status != "skipped" || !strings.Contains(hook.Note, "regreen verify --pre-push") {
+	if hook.Status != "skipped" || !strings.Contains(hook.Note, "regreen verify --pre-push") || !strings.Contains(hook.Note, "standard input") {
 		t.Fatalf("actions = %+v", res.Actions)
 	}
 	if !strings.Contains(hook.Note, `"`) {
@@ -369,6 +420,10 @@ func TestClaudeSettingsInvalidIsSkipped(t *testing.T) {
 		"permissions null":   `{"permissions":null}`,
 		"ask object":         `{"permissions":{"ask":{}}}`,
 		"ask null":           `{"permissions":{"ask":null}}`,
+		"deny object":        `{"permissions":{"deny":{}}}`,
+		"allow string":       `{"permissions":{"allow":"x"}}`,
+		"invalid utf8":       "{\"a\":\"\xff\"}",
+		"invalid utf8 key":   "{\"\xff\":1}",
 	} {
 		t.Run(name, func(t *testing.T) {
 			repo := newRepo(t)
@@ -418,10 +473,23 @@ func TestCodexRules(t *testing.T) {
 	}
 
 	// Own file with the marker is replaced; a foreign file is kept.
-	write(t, path, "# regreen codex rules v1\nold\n")
+	oldRules := "# regreen codex rules v1\nold\n"
+	knownCodexRules = append(knownCodexRules, oldRules)
+	t.Cleanup(func() { knownCodexRules = knownCodexRules[:len(knownCodexRules)-1] })
+	write(t, path, oldRules)
 	res = mustRun(t, Options{Repo: repo, Agent: "codex"})
 	if a := action(t, res, ".codex/rules/regreen.rules"); a.Status != "updated" {
 		t.Errorf("action = %+v", a)
+	}
+	// The marker alone does not make a file ours.
+	extended := codexRules + "# mine\n"
+	write(t, path, extended)
+	res = mustRun(t, Options{Repo: repo, Agent: "codex"})
+	if a := action(t, res, ".codex/rules/regreen.rules"); a.Status != "skipped" {
+		t.Errorf("extended: %+v", a)
+	}
+	if read(t, path) != extended {
+		t.Error("extended rules file rewritten")
 	}
 	write(t, path, "# mine\n")
 	res = mustRun(t, Options{Repo: repo, Agent: "codex"})
@@ -613,5 +681,54 @@ func TestInstalledHookBlocksWithoutRegreen(t *testing.T) {
 	}
 	if got := gitIn(t, remote, "for-each-ref"); got != "" {
 		t.Errorf("remote received refs: %q", got)
+	}
+}
+
+// Everything the merge does not understand comes through byte for byte
+// (only re-indented), including numbers and strings that json.Marshal would
+// rewrite.
+func TestClaudeSettingsPreservesValues(t *testing.T) {
+	repo := newRepo(t)
+	path := filepath.Join(repo.Dir(), ".claude", "settings.json")
+	write(t, path, `{"big":12345678901234567890123,"f":1.50e+10,"u":"caf\u00e9 \u2028 é","esc":"a\"b\\c\/d","html":"<a>&</a>",`+
+		`"permissions":{"allow":["Bash(ls)"],"deny":["Bash(rm *)"],"ask":["Bash(a<b>&c)","x\u2028y"]}}`)
+	mustRun(t, Options{Repo: repo, Agent: "claude-code"})
+	got := read(t, path)
+	for _, want := range []string{
+		"12345678901234567890123", "1.50e+10", `"caf\u00e9 \u2028 é"`, `"a\"b\\c\/d"`, `"<a>&</a>"`,
+		`"Bash(a<b>&c)"`, `"x\u2028y"`, `"Bash(ls)"`, `"Bash(rm *)"`, `"Bash(git push *)"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("merged file lacks %s:\n%s", want, got)
+		}
+	}
+	var v struct {
+		Permissions struct{ Allow, Deny, Ask []string }
+	}
+	if err := json.Unmarshal([]byte(got), &v); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Permissions.Allow) != 1 || len(v.Permissions.Deny) != 1 || len(v.Permissions.Ask) != 3 {
+		t.Errorf("permissions = %+v", v.Permissions)
+	}
+}
+
+func TestClaudeSettingsKeepsFileMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes mean nothing on Windows")
+	}
+	repo := newRepo(t)
+	path := filepath.Join(repo.Dir(), ".claude", "settings.json")
+	write(t, path, `{}`)
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, Options{Repo: repo, Agent: "claude-code"})
+	fi, err := os.Stat(path)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v, err %v", fi.Mode(), err)
+	}
+	if !strings.Contains(read(t, path), "git push") {
+		t.Error("rule not added")
 	}
 }

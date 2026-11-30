@@ -74,7 +74,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	for _, a := range res.Actions {
 		switch {
 		case a.Path == "":
-			_, _ = fmt.Fprintf(stdout, "note: %s\n", a.Note)
+			_, _ = fmt.Fprintf(stdout, "%s: %s\n", a.Status, a.Note)
 		case a.Note == "":
 			_, _ = fmt.Fprintf(stdout, "%s %s\n", a.Status, a.Path)
 		default:
