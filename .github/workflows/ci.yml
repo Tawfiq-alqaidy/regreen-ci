@@ -61,6 +61,11 @@ jobs:
           # verify needs the full history: the base branch and every commit
           # of the pull request.
           fetch-depth: 0
+          # This job builds and runs the pull request's code; keep the token
+          # out of the checkout's git configuration while it does. The
+          # repository is public, so verify's git ls-remote origin needs no
+          # credentials.
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
