@@ -168,20 +168,32 @@ func runHelper(mode string, args []string) int {
 			return 1
 		}
 		return 0
-	case "flag-and-write":
-		// args: update-index flag, file, content[, "sleep"]. Marks file in
-		// the index of the working tree it runs in, writes content to it,
-		// and hangs when asked to.
-		cmd := exec.Command("git", "update-index", args[0], "--", args[1]) //nolint:gosec // G204: test helper
+	case "flag-once":
+		// args: marker, update-index flag, file, content[, "sleep"]. The
+		// first run (no marker yet) creates the marker, marks file in the
+		// index of the working tree it runs in, writes content (upper case)
+		// to it, and
+		// hangs when asked to; later runs do nothing. This plays a developer
+		// marking a local override once, while a command runs.
+		if _, err := os.Stat(args[0]); err == nil { //nolint:gosec // G703: test helper checks the marker the test named
+			return 0
+		}
+		if err := os.WriteFile(args[0], nil, 0o600); err != nil { //nolint:gosec // G703: test helper writes the marker the test named
+			fmt.Println(err)
+			return 1
+		}
+		cmd := exec.Command("git", "update-index", args[1], "--", args[2]) //nolint:gosec // G204: test helper
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 		if err := cmd.Run(); err != nil {
 			return 1
 		}
-		if err := os.WriteFile(args[1], []byte(args[2]), 0o600); err != nil { //nolint:gosec // G703: test helper writes the file the test named
+		// Upper case, so the content differs from the command line (which
+		// sits in the committed regreen.yml).
+		if err := os.WriteFile(args[2], []byte(strings.ToUpper(args[3])), 0o600); err != nil { //nolint:gosec // G703: test helper writes the file the test named
 			fmt.Println(err)
 			return 1
 		}
-		if len(args) > 3 && args[3] == "sleep" {
+		if len(args) > 4 && args[4] == "sleep" {
 			time.Sleep(time.Minute)
 		}
 		return 0

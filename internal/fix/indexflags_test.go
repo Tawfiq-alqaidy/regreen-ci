@@ -299,41 +299,188 @@ func TestAnInPlaceClaimIsRefusedOnceTheIndexHasFlags(t *testing.T) {
 	}
 }
 
-// A fix command that, besides its fix, flags a file in an in_place
-// workdir while it runs (here README.md, with content of its own) gets an
-// error, and the file, its bit and its content stay as they are: nothing is
-// staged around it and reset --hard never runs, also after a timeout.
+// midRunOverride is what the developer writes to README.md when marking it
+// mid-run: the flag-once helper writes its argument in upper case, so the
+// content is not the command line committed in regreen.yml (and has no
+// newline, which a YAML scalar would fold).
+const midRunOverride = "MIDRUN-OVERRIDE"
+
+// flagOnce is a command that marks README.md skip-worktree and writes
+// midRunOverride to it the first time it runs (marker records that), and
+// then hangs if sleep is set.
+func flagOnce(t *testing.T, sleep bool) string {
+	t.Helper()
+	args := []string{filepath.Join(t.TempDir(), "flagged"), "--skip-worktree", "README.md", strings.ToLower(midRunOverride)}
+	if sleep {
+		args = append(args, "sleep")
+	}
+	return markedHelperCommand("flag-once", args...)
+}
+
+// checkInPlaceFlagsError fails unless err is the in_place tool error: it
+// tells the agent not to touch the marks and to call wait_for_ci again,
+// and gives no update-index advice.
+func checkInPlaceFlagsError(t *testing.T, err error, c string) {
+	t.Helper()
+	if !errors.Is(err, vcs.ErrIndexFlags) {
+		t.Fatalf("err = %v", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{"developer's own checkout", "Do NOT change those marks", "wait_for_ci again with commit " + c,
+		"make them again in the new workdir", "Nothing was committed or pushed"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("message lacks %q: %s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "update-index") || strings.Contains(msg, "Clear the marks") || strings.Contains(msg, "Nothing was staged") {
+		t.Fatalf("message gives the wrong advice: %s", msg)
+	}
+}
+
+// checkMidRunOverrideKept fails unless README.md in the developer's
+// checkout still holds the override with its skip-worktree bit, and nothing
+// was committed there, pushed or counted.
+func checkMidRunOverrideKept(t *testing.T, e *testEnv, c string) {
+	t.Helper()
+	tr := e.tr
+	if b, _ := os.ReadFile(filepath.Join(tr.Dir, "README.md")); string(b) != midRunOverride {
+		t.Fatalf("README.md = %q", b)
+	}
+	if v := tr.Git("ls-files", "-v", "README.md"); v != "S README.md" {
+		t.Fatalf("README.md is listed as %q", v)
+	}
+	if tr.Git("rev-parse", "HEAD") != c || e.rejections(c) != 0 {
+		t.Fatal("committed in the developer's checkout, or counted")
+	}
+}
+
+// moveToAWorktree runs wait_for_ci again for c and checks that it replaced
+// the in_place claim with a worktree.
+func moveToAWorktree(t *testing.T, e *testEnv, c string) string {
+	t.Helper()
+	wait, err := e.svc.WaitForCI(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !wait.Fixable || sameDir(t, wait.Workdir, e.tr.Dir) || e.claim(c).Mode != modeWorktree {
+		t.Fatalf("not moved to a worktree: %+v, claim %+v", wait, e.claim(c))
+	}
+	return wait.Workdir
+}
+
+// checkPushedWithoutOverride fails unless commit is the remote tip and no
+// file of it holds the override.
+func checkPushedWithoutOverride(t *testing.T, tr *testRepo, commit string) {
+	t.Helper()
+	if remoteTip(t, tr) != commit {
+		t.Fatalf("remote tip is not %s", commit)
+	}
+	for _, f := range strings.Fields(runGit(t, tr.Origin, "ls-tree", "-r", "--name-only", commit)) {
+		if strings.Contains(runGit(t, tr.Origin, "show", commit+":"+f), midRunOverride) {
+			t.Fatalf("the override reached the remote in %s", f)
+		}
+	}
+}
+
+// The developer marks a local override in their checkout while regreen
+// works in it (in_place), during the checks of submit_fix or the fix command
+// of apply_autofix. The tool returns an error that says to leave the marks
+// alone and call wait_for_ci again; that call moves the fix to a worktree,
+// the fix made there is pushed without the override, and the developer's
+// file and bit are unchanged throughout.
+func TestInPlaceFlagsSetMidRunMoveTheFixToAWorktree(t *testing.T) {
+	t.Parallel()
+	fixed := strings.Replace(brokenA, "BAD", "1", 1)
+	t.Run("submit_fix", func(t *testing.T) {
+		t.Parallel()
+		run := flagOnce(t, false) + " && " + lintRun
+		e, c := fixEnv(t, "checks:\n"+checkLine("lint", run, lintFix)+fixPolicy("3"))
+		tr := e.tr
+		tr.Write("src/a.go", fixed)
+		_, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+		checkInPlaceFlagsError(t, err, c)
+		checkMidRunOverrideKept(t, e, c)
+		if remoteTip(t, tr) != c {
+			t.Fatal("pushed")
+		}
+
+		dir := moveToAWorktree(t, e, c)
+		if err := os.WriteFile(filepath.Join(dir, "src", "a.go"), []byte(fixed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+		if err != nil || res.Status != "pushed" {
+			t.Fatalf("from the worktree: %+v, %v", res, err)
+		}
+		checkPushedWithoutOverride(t, tr, res.Commit)
+		checkMidRunOverrideKept(t, e, c)
+		if b, _ := os.ReadFile(filepath.Join(tr.Dir, "src", "a.go")); string(b) != fixed {
+			t.Fatal("the agent's edit in the developer's checkout was changed")
+		}
+	})
+	t.Run("apply_autofix", func(t *testing.T) {
+		t.Parallel()
+		fix := lintFix + " && " + flagOnce(t, false)
+		e, c := fixEnv(t, "checks:\n"+checkLine("lint", lintRun, fix)+fixPolicy("3"))
+		tr := e.tr
+		_, err := e.svc.ApplyAutofix(context.Background(), "lint-1")
+		checkInPlaceFlagsError(t, err, c)
+		checkMidRunOverrideKept(t, e, c)
+
+		moveToAWorktree(t, e, c)
+		auto, err := e.svc.ApplyAutofix(context.Background(), "lint-1")
+		if err != nil || auto.Status != "fixed" {
+			t.Fatalf("autofix in the worktree: %+v, %v", auto, err)
+		}
+		res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+		if err != nil || res.Status != "pushed" {
+			t.Fatalf("from the worktree: %+v, %v", res, err)
+		}
+		checkPushedWithoutOverride(t, tr, res.Commit)
+		checkMidRunOverrideKept(t, e, c)
+	})
+}
+
+// A fix command that marks the override and then times out: the discard
+// (reset --hard) is refused, so the override and its bit survive, and the
+// error is the in_place one.
 func TestApplyAutofixNeverDiscardsOverFlagsSetWhileItRuns(t *testing.T) {
 	t.Parallel()
-	const content = "midrun-override" // a YAML scalar folds a newline
-	flag := []string{"--skip-worktree", "README.md", content}
-	for _, tc := range []struct {
-		name string
-		args []string
-		mod  func(*Options)
-		want string
-	}{
-		{"stage", flag, func(*Options) {}, "Nothing was staged"},
-		{"timeout", append(flag[:3:3], "sleep"), func(o *Options) { o.CommandTimeout = 1500 * time.Millisecond }, "were not discarded"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	fix := lintFix + " && " + flagOnce(t, true)
+	e, c := fixEnv(t, "checks:\n"+checkLine("lint", lintRun, fix)+fixPolicy("3"),
+		func(o *Options) { o.CommandTimeout = 1500 * time.Millisecond })
+	_, err := e.svc.ApplyAutofix(context.Background(), "lint-1")
+	if err == nil || !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "were not discarded") {
+		t.Fatalf("err = %v", err)
+	}
+	checkInPlaceFlagsError(t, err, c)
+	checkMidRunOverrideKept(t, e, c)
+	if remoteTip(t, e.tr) != c {
+		t.Fatal("pushed")
+	}
+}
+
+// A regreen worktree whose index has flags is kept when CI passes:
+// git status calls the flagged file clean, but its content is in no commit.
+func TestWaitForCISuccessKeepsAWorktreeWithIndexFlags(t *testing.T) {
+	t.Parallel()
+	for _, bit := range indexFlagBits {
+		t.Run(bit.name, func(t *testing.T) {
 			t.Parallel()
-			fix := lintFix + " && " + markedHelperCommand("flag-and-write", tc.args...)
-			e, c := fixEnv(t, "checks:\n"+checkLine("lint", lintRun, fix)+fixPolicy("3"), tc.mod)
-			tr := e.tr
-			_, err := e.svc.ApplyAutofix(context.Background(), "lint-1")
-			if !errors.Is(err, vcs.ErrIndexFlags) || !strings.Contains(err.Error(), tc.want) ||
-				!strings.Contains(err.Error(), "assume-unchanged or skip-worktree") {
-				t.Fatalf("err = %v", err)
+			e, c := overrideEnvWithoutFlags(t)
+			dir := worktreeWithFlags(t, e, c, bit.flag)
+			if s := runGit(t, dir, "status", "--porcelain"); s != "" {
+				t.Fatalf("setup: the worktree is not clean as git status sees it: %q", s)
 			}
-			if b, _ := os.ReadFile(filepath.Join(tr.Dir, "README.md")); string(b) != content {
-				t.Fatalf("README.md = %q", b)
+			e.prov.script(c, replyStatus(ci.StatusSuccess, c))
+			if _, err := e.svc.WaitForCI(context.Background(), c); err != nil {
+				t.Fatal(err)
 			}
-			if v := tr.Git("ls-files", "-v", "README.md"); v != "S README.md" {
-				t.Fatalf("README.md is listed as %q", v)
+			if b, err := os.ReadFile(filepath.Join(dir, "src", "b.go")); err != nil || string(b) != "package src\n\n// agent\n" { //nolint:gosec // G304: a file of the test's own worktree
+				t.Fatalf("the worktree was removed or changed: %q, %v", b, err)
 			}
-			if tr.Git("rev-parse", "HEAD") != c || remoteTip(t, tr) != c || e.rejections(c) != 0 {
-				t.Fatal("committed, pushed or counted")
+			if !strings.Contains(e.logs.String(), "keeping the worktree") {
+				t.Fatal("not logged")
 			}
 		})
 	}

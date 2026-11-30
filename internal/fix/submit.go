@@ -89,7 +89,7 @@ func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (Sub
 	}
 
 	work := fc.work
-	tree, err := s.stagedTree(ctx, work)
+	tree, err := s.stagedTree(ctx, fc)
 	if err != nil {
 		return SubmitResult{}, err
 	}
@@ -139,7 +139,7 @@ func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (Sub
 	}
 	// The checks ran on the files the policy judged; anything they changed
 	// was not judged.
-	after, err := s.stagedTree(ctx, work)
+	after, err := s.stagedTree(ctx, fc)
 	if err != nil {
 		return SubmitResult{}, err
 	}
@@ -383,10 +383,11 @@ func (s *Service) unpushedAttempt(ctx context.Context, fc *fixContext, failureID
 
 // stagedTree stages everything in the workdir and returns the tree of the
 // index.
-func (s *Service) stagedTree(ctx context.Context, work *vcs.Repo) (string, error) {
+func (s *Service) stagedTree(ctx context.Context, fc *fixContext) (string, error) {
+	work := fc.work
 	if err := work.StageAll(ctx); err != nil {
 		if errors.Is(err, vcs.ErrIndexFlags) {
-			return "", indexFlagsError(work.Dir(), err)
+			return "", indexFlagsError(fc, err)
 		}
 		return "", fmt.Errorf("stage the workdir: %w", err)
 	}
@@ -495,12 +496,29 @@ func (s *Service) reject(ctx context.Context, fc *fixContext, sub submission, re
 
 // indexFlagsError is the tool error for a workdir whose index has entries
 // marked assume-unchanged or skip-worktree. The workdir was free of them
-// when regreen chose it, so something set them since (the agent, in a
-// regreen worktree). regreen never clears them: they may hold a
-// developer's local override. err is the vcs.ErrIndexFlags it wraps.
-func indexFlagsError(dir string, err error) error {
+// when regreen chose it, so something set them since. regreen never clears
+// them, and what the agent is told depends on whose workdir it is:
+//   - in_place: the workdir is the developer's own checkout, and the marks
+//     are most likely theirs, keeping a local override out of commits.
+//     Clearing them would let the override be staged and pushed, so the
+//     agent must leave them alone and move to a worktree: the flagged
+//     index now makes the checkout ineligible (canFixInPlace, validWorkdir).
+//   - worktree: regreen's own worktree, where only the agent or a command
+//     can have set them, so clearing them is safe.
+//
+// Nothing was committed or pushed (staging may already have run on the
+// path after the checks). err is the vcs.ErrIndexFlags it wraps.
+func indexFlagsError(fc *fixContext, err error) error {
+	dir := fc.work.Dir()
+	if fc.claim.Mode == modeInPlace {
+		return fmt.Errorf("index entries in the developer's own checkout %s are now marked assume-unchanged or skip-worktree "+
+			"(developers mark local overrides this way), so regreen will not work in it any more. Do NOT change those marks "+
+			"or those files. Nothing was committed or pushed, nothing was discarded, and no attempt was counted. "+
+			"Next: call wait_for_ci again with commit %s; regreen will set up a separate worktree. Your uncommitted edits "+
+			"stay in the checkout untouched: make them again in the new workdir: %w", dir, fc.commit, err)
+	}
 	return fmt.Errorf("index entries in the workdir %s are marked assume-unchanged or skip-worktree, so regreen cannot "+
-		"stage what those files hold (git ls-files -v shows them with a lower-case or S tag). Nothing was staged, committed, "+
+		"stage what those files hold (git ls-files -v shows them with a lower-case or S tag). Nothing was committed, "+
 		"pushed or discarded, and no attempt was counted. Clear the marks (git update-index --no-assume-unchanged <path>, "+
 		"git update-index --no-skip-worktree <path>) or report this to the developer, then call the tool again: %w", dir, err)
 }

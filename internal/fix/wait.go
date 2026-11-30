@@ -357,6 +357,13 @@ func (s *Service) cleanUpWorktree(ctx context.Context, t target, claim state.Cla
 	if clean, err := work.IsClean(ctx); err != nil || !clean {
 		return
 	}
+	// git status calls a flagged file clean whatever it holds, so removing
+	// the worktree could delete content that is in no commit.
+	if flagged, err := work.IndexFlags(ctx); err != nil || flagged {
+		s.log.WarnContext(ctx, "keeping the worktree: its index has entries marked assume-unchanged or skip-worktree",
+			slog.String("path", dir))
+		return
+	}
 	if err := s.o.Repo.RemoveWorktree(ctx, dir); err != nil {
 		s.log.WarnContext(ctx, "could not remove the worktree",
 			slog.String("path", dir), slog.String("error", strconv.Quote(err.Error())))

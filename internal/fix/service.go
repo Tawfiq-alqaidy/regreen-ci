@@ -409,8 +409,10 @@ func (s *Service) validWorkdir(ctx context.Context, t target, c state.Claim) (st
 		return "", fmt.Errorf("read the index flags of %s: %w", dir, err)
 	}
 	if flagged {
-		return "", fmt.Errorf("the checkout %s now has index entries marked assume-unchanged or skip-worktree, "+
-			"so regreen no longer works in it (it leaves the developer's files and marks alone)", dir)
+		return "", fmt.Errorf("the developer's checkout %s now has index entries marked assume-unchanged or skip-worktree "+
+			"(developers mark local overrides this way), so regreen no longer works in it; do NOT change those marks or "+
+			"those files. Your uncommitted edits stay there untouched: make them again in the workdir the next wait_for_ci "+
+			"sets up", dir)
 	}
 	return dir, nil
 }
