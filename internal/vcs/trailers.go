@@ -62,6 +62,45 @@ func (r *Repo) Log(ctx context.Context, from string, limit int) ([]Commit, error
 	return parseLog(string(out))
 }
 
+// historyCap bounds the output HistoryHasFix reads: a commit's line is about
+// 150 bytes, so the cap holds well over 100,000 commits.
+const historyCap = 32 << 20
+
+// HistoryHasFix reports whether any commit reachable from head (every parent
+// is followed, not only first parents) carries a Regreen-Fix trailer, read
+// the way Log reads it. More than limit reachable commits is an error, never
+// a "no": a walk over part of the history cannot say there is no fix commit
+// in it. head must be a full hex name.
+func (r *Repo) HistoryHasFix(ctx context.Context, head string, limit int) (bool, error) {
+	if err := requireHex("head", head); err != nil {
+		return false, err
+	}
+	if limit < 1 {
+		return false, fmt.Errorf("history: limit must be at least 1, got %d", limit)
+	}
+	out, over, err := r.gitLimit(ctx, historyCap, "-c", "trailer.separators=:", "log", "-z",
+		"--max-count="+strconv.Itoa(limit+1), logFormat, "--end-of-options", head, "--")
+	if err != nil {
+		return false, err
+	}
+	if over {
+		return false, fmt.Errorf("git log: the history of %s is larger than %d bytes", head, int64(historyCap))
+	}
+	commits, err := parseLog(string(out))
+	if err != nil {
+		return false, err
+	}
+	if len(commits) > limit {
+		return false, fmt.Errorf("the history of %s has more than %d commits", head, limit)
+	}
+	for _, c := range commits {
+		if c.HasFix {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func parseLog(out string) ([]Commit, error) {
 	if out == "" {
 		return nil, nil

@@ -61,3 +61,25 @@ func (r *Repo) RemoteHeads(ctx context.Context, remote string) (map[string]strin
 	}
 	return heads, nil
 }
+
+// HasRemote reports whether name is the name of a configured remote. git
+// gives a pre-push hook either a remote's name or, for `git push <url>`, the
+// URL itself, and only a configured remote can be asked for its default
+// branch. The names come from `git remote` and are compared exactly, so the
+// value is never handed to git: a URL, a path or anything else that is not
+// a remote's name is false, not an error.
+func (r *Repo) HasRemote(ctx context.Context, name string) (bool, error) {
+	out, over, err := r.gitLimit(ctx, remoteHeadsCap, "remote")
+	if err != nil {
+		return false, err
+	}
+	if over {
+		return false, fmt.Errorf("git remote: output is larger than %d bytes", int64(remoteHeadsCap))
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if name != "" && strings.TrimRight(line, "\r") == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}

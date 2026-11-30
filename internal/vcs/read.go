@@ -152,6 +152,13 @@ func (r *Repo) configBool(ctx context.Context, key string) (bool, error) {
 	}
 }
 
+// ErrNoDefaultBranch is wrapped by RemoteDefault's error when the remote
+// answered but has no usable default branch: it is empty, its HEAD names a
+// branch it does not have, or its HEAD is not a symbolic ref. An error that
+// does not wrap it (the remote could not be reached, or answered with
+// something malformed) says nothing about the remote's branches.
+var ErrNoDefaultBranch = errors.New("the remote has no default branch")
+
 // RemoteDefault returns the default branch of a remote and the commit it
 // points at, from `git ls-remote --symref`.
 func (r *Repo) RemoteDefault(ctx context.Context, remote string) (branch, commit string, err error) {
@@ -183,13 +190,14 @@ func parseLsRemote(out string) (branch, commit string, err error) {
 		}
 	}
 	if branch == "" {
-		return "", "", fmt.Errorf("git ls-remote: no default branch in the output")
+		return "", "", fmt.Errorf("git ls-remote: HEAD is missing or not a symbolic ref: %w", ErrNoDefaultBranch)
 	}
 	if err := requireBranch("remote default branch", branch); err != nil {
 		return "", "", err
 	}
 	if commit == "" {
-		return "", "", fmt.Errorf("git ls-remote: no commit for HEAD in the output")
+		// An unborn HEAD: the branch it names has no commit.
+		return "", "", fmt.Errorf("git ls-remote: default branch %q has no commit: %w", branch, ErrNoDefaultBranch)
 	}
 	if err := requireHex("remote HEAD", commit); err != nil {
 		return "", "", err
