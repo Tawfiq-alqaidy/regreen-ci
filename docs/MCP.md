@@ -78,7 +78,7 @@ All outputs are JSON objects (the MCP `structuredContent`); the client also gets
 
 Input: `commit` (optional; a full commit hash, default `HEAD` of the checkout).
 
-Polls CI for up to about 45 seconds. `pending` and `no_runs` (GitHub had not created the runs yet) mean: call again. It records the commit as claimed in the local state, never returns logs, and on a failure sets up the workdir. `fixable` is false when regreen will not fix the commit: it is on the default branch, it is not the tip of a pushed branch (fetch first if it was pushed from elsewhere), or several branches point at it.
+Polls CI for up to about 45 seconds. `pending` and `no_runs` (GitHub had not created the runs yet) mean: call again. It records the commit as claimed in the local state, never returns logs, and on a failure sets up the workdir. `fixable` is false when regreen will not fix the commit: it is on the default branch, it is not the tip of a branch on the remote (regreen asks the remote with `git ls-remote --heads`, so no fetch is needed), or several branches point at it.
 
 ```json
 {
@@ -196,7 +196,7 @@ When a tool cannot do its job (a git or network error, a push the remote refused
 
 The state directory is `$REGREEN_STATE_DIR` if set, else `$XDG_STATE_HOME/regreen`, else `~/.local/state/regreen` on Linux, else `~/Library/Application Support/regreen` on macOS and `%AppData%\regreen` on Windows. It holds `state.json` (claimed commits and a count of rejected submissions) and `worktrees/`. It never holds a token. Deleting it does not reset the attempts already pushed, which are counted from the commit trailers; a deleted directory (and its `worktrees/`) is created again when it is next needed, even while the server runs.
 
-When the client disconnects or the server gets Ctrl-C or SIGTERM, a tool call still running is cancelled (its check command is killed) and regreen waits up to 15 seconds for it to finish before it exits.
+When the client disconnects or the server gets SIGTERM or Ctrl-C, a tool call still running is cancelled (its check command is killed) and regreen waits up to 15 seconds for it to finish before it exits. A git step that writes (staging, commit, push, stash, worktree changes) is not cancelled: it finishes under its own timeout (2 minutes, 5 for a push), so no `.git/index.lock` is left behind. If a push is still running after the 15 seconds, regreen exits and git finishes the push on its own; the next `submit_fix` picks the attempt up. Ctrl-C typed in a terminal also reaches git directly (it goes to the whole process group), so there git can still be interrupted.
 
 Diagnostics go to the server's stderr, which most clients write to their own log file. Stdout carries only the protocol.
 
@@ -204,10 +204,10 @@ Diagnostics go to the server's stderr, which most clients write to their own log
 
 - Fixes follow the rules; they are not proven correct. Review them.
 - The agent can bypass regreen with plain `git push`, and can reset the attempt count by pushing a commit without the `Regreen-Fix` trailer. M4 (`regreen verify` as a required check, the pre-push hook, agent permission settings from `regreen init`) closes this.
-- regreen finds the branch from your local remote-tracking refs. If CI failed on a commit pushed from somewhere else, run `git fetch` first. An agent that rewrites those refs can make `submit_fix` push a judged fix to another branch (never the default branch, which is read from the remote).
+- regreen asks the remote for its branches (`git ls-remote --heads`) on every tool call, so rewriting local remote-tracking refs no longer moves a fix to another branch. The remote's URL and transport settings still come from `.git/config`, which the agent can write.
 - One server per repository: two regreen servers on the same repository do not wait for each other.
 - While a tool call runs in your own checkout, edits you make there are judged and pushed with the fix (see above).
 - Sparse checkout switched on in the repository's shared configuration by hand (`core.sparseCheckout` without `extensions.worktreeConfig`) cannot be fixed in a worktree; to make the setting per worktree, run `git sparse-checkout init --cone` (or `--no-cone`, the mode the repository already uses) in your own checkout. It leaves the patterns unchanged. This is a step for you to run; the agent should not.
 - Only GitHub Actions on github.com.
 - The check commands run in the workdir with your user's rights, as they would in CI.
-- Windows: the Windows command runner and a Windows job in the project's CI exist, but nothing has run on Windows yet; the first CI run will show it. Processes a check command leaves running after it exits are not killed on Windows.
+- Windows: the project's test suite runs on `windows-latest` in CI since the M3 pull request; its latest run there (2026-11-30, run 46428642434) passed. Processes a check command leaves running after it exits are not killed on Windows, and the pre-push hook is untested there (its tests are skipped on Windows).
