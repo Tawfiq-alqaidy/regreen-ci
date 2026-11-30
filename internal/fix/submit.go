@@ -454,6 +454,9 @@ func (s *Service) push(ctx context.Context, fc *fixContext, hash string) (Submit
 		return SubmitResult{}, fmt.Errorf("push %s to %s/%s: %w; the fix stays committed in the workdir: call submit_fix again with the same failure_id to retry the push",
 			hash, fc.claim.Remote, fc.claim.Branch, err)
 	}
+	// The remote's branches read earlier in this call no longer hold for
+	// this branch; nothing after the push may go by them.
+	fc.heads.forget()
 	s.log.InfoContext(ctx, "fix pushed", slog.String("commit", hash),
 		slog.String("remote", strconv.Quote(fc.claim.Remote)), slog.String("branch", strconv.Quote(fc.claim.Branch)))
 	return s.pushedResult(fc, hash), nil

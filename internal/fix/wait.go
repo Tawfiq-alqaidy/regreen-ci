@@ -230,9 +230,12 @@ func (s *Service) setUpWorkdir(ctx context.Context, t target, claim state.Claim,
 
 // targetBranch finds the remote branch a fix of commit is pushed to: the
 // current branch's upstream if it points at commit, else the only branch of
-// the remote that does.
+// the remote that does. The branches and their tips come from the remote
+// itself (t.heads), not from local remote-tracking refs, which the agent
+// can rewrite to redirect the fix; only which upstream the developer's
+// branch has is read locally, since that is about the checkout.
 func (s *Service) targetBranch(ctx context.Context, t target, commit string) (branch, refusal string, _ error) {
-	branches, err := s.o.Repo.RemoteBranchesAt(ctx, t.remote, commit)
+	branches, err := t.heads.branchesAt(ctx, commit)
 	if err != nil {
 		return "", "", fmt.Errorf("list the branches at %s: %w", commit, err)
 	}
