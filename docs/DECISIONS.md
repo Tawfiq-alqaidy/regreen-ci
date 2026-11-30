@@ -31,10 +31,10 @@ Each entry records what was decided, the alternatives, and why. Newest entries g
 - **Why:** The brief asks for few dependencies, each justified. regreen has a handful of subcommands with few flags, which the standard library handles. If flag handling grows past what `flag.FlagSet` per subcommand does comfortably, revisit this.
 - **Cost if wrong:** Moving to cobra later means rewriting `cmd/regreen/app.go` and its tests; nothing under `internal/` depends on it.
 
-## D5. `run(args, stdout, stderr) int` instead of logic in `main()`
+## D5. `run(args, stdin, stdout, stderr) int` instead of logic in `main()`
 
-- **Date:** 2026-11-23 (M0)
-- **Decision:** `main()` only calls `run` and exits with its return value. `run` receives its output streams as parameters.
+- **Date:** 2026-11-23 (M0; signature extended in M3)
+- **Decision:** `main()` only calls `run` and exits with its return value. `run` receives its standard streams as parameters. Until M3 it took only the output streams (`run(args, stdout, stderr)`); M3 added `stdin`, because `regreen mcp` reads the protocol from it.
 - **Alternatives:** Logic in `main()` tested by building and executing the binary.
 - **Why:** In-process tests are fast and can assert exactly what goes to stdout and what goes to stderr. That separation is a hard requirement for `regreen mcp`, where stdout carries the protocol.
 
@@ -337,3 +337,244 @@ Each entry records what was decided, the alternatives, and why. Newest entries g
 - **Alternatives:** Keep `(string, error)` and let the caller pass the step and the commit to `Build` (the first version); return the job and step IDs only.
 - **Why:** The ID comes from the agent (D33). With a string result, M3 would have had to trust its own copy of the step for an ID it cannot verify, and could not tell that an ID named a job on another commit. With the step and commit rebuilt by the provider, M3 can check the binding, and `Build` describes the step the log really came from. `Partial` keeps "this is not the whole story" from being lost between the adapter and the excerpt: an agent or a person reading `Truncated` knows to treat a short or empty excerpt with care.
 - **Cost if wrong:** An interface change for any future provider, which must also rebuild the step and commit. `Truncated` no longer means only "TrimLog cut something", so a caller that wants that alone must call `TrimLog` itself.
+
+## D43. The official MCP Go SDK, v1.8.0
+
+- **Date:** 2026-11-24 (M3)
+- **Decision:** `regreen mcp` uses `github.com/modelcontextprotocol/go-sdk` v1.8.0 (package `mcp`), pinned in `go.mod`. It is the only new direct dependency of M3. It adds these indirect modules to `go.mod`: `github.com/google/jsonschema-go` v0.4.3 (input and output schemas inferred from Go structs), `github.com/segmentio/encoding` v0.5.4 and `github.com/segmentio/asm` v1.1.3 (the SDK's JSON encoder), `github.com/yosida95/uritemplate/v3` v3.0.2 (resource templates), `golang.org/x/oauth2` v0.35.0 (OAuth for the HTTP transports), `golang.org/x/sync` v0.20.0 (`errgroup`), `golang.org/x/sys` v0.41.0 (CPU feature checks in segmentio) and `golang.org/x/time` v0.15.0 (rate limiting). The SDK's module graph also names `golang-jwt/jwt`, `go-cmp` and `golang.org/x/tools`; nothing regreen builds imports them, so `go mod tidy` leaves them out of `go.mod`. regreen uses only the stdio transport and tools: no OAuth, no HTTP transport, no resources.
+- **Alternatives:** A community SDK (`mark3labs/mcp-go`); writing JSON-RPC over stdio by hand.
+- **Why:** The brief asks for the official SDK. It is maintained with the protocol specification, it infers the JSON schemas from the tool's input and output types (so the schema the agent sees cannot drift from the code), and it ships an in-memory transport that lets tests join a real client and a real server without a process. A hand-written server would save the indirect modules but would mean owning the protocol's versioning and edge cases.
+- **Cost if wrong:** Eight indirect modules, most of them for features regreen does not use, are compiled into the binary and must be watched for advisories. The SDK is young; an API change means touching `internal/mcpserver` only, since nothing else imports it.
+
+## D44. The fix workflow lives in a new package, `internal/fix`
+
+- **Date:** 2026-11-24 (M3; assumption A1)
+- **Decision:** A core package `internal/fix` owns the whole workflow as a `Service` with one method per tool (`WaitForCI`, `GetFailure`, `ApplyAutofix`, `SubmitFix`). `internal/mcpserver` only maps tool inputs onto those calls and their results onto JSON. Dependencies point one way: `mcpserver → fix → {vcs, state, ci, config, failure, policy}`; `vcs` and `state` import nothing from this module.
+- **Alternatives:** Put the workflow in `internal/mcpserver`, as the brief's layout suggests by listing no other home.
+- **Why:** The brief says the MCP layer is thin. M4 (`verify`, the pre-push hook) and M6 (`watch`) need the same rules, and they must not depend on an MCP SDK. A core with plain Go types is also what the tests drive directly.
+- **Cost if wrong:** One more package to learn. If the boundary is drawn badly, logic leaks into the adapter; the adapter tests (`internal/mcpserver`) use a fake `Fixer` and would not catch it.
+
+## D45. Rules and checks are read from the base branch, found with `ls-remote`
+
+- **Date:** 2026-11-24 (M3; maintainer decision M1, assumption A2)
+- **Decision:** Every tool that needs `regreen.yml` asks the remote for its default branch and that branch's commit with `git ls-remote --symref <remote> HEAD`, makes sure the commit is present (a fetch with no destination refspec, so only `FETCH_HEAD` is written), and reads `regreen.yml` from that commit as a git object (a regular file of at most 1 MiB). A base branch without the file is an error: "no regreen.yml on the base branch <name>; regreen reads its rules from there". The working tree and the failing commit are never read for rules or check commands.
+- **Alternatives:** Read the working tree (what the agent edits); read the failing commit (which the agent's branch controls); read the local `refs/remotes/origin/HEAD` (which the agent can move).
+- **Why:** The agent can edit `regreen.yml` in its workdir and could have changed it in the failing commit. Rules that come from the default branch on the remote can only change through review. The commands the checks run come from the same place, so an agent cannot swap a check for `true`.
+- **Cost if wrong:** One network round trip per tool call. A repository whose default branch has no `regreen.yml` cannot be fixed until one is merged there. A rule change on the default branch applies to fixes in progress at their next call.
+
+## D46. The full policy judges one diff from the failing commit, autofix included
+
+- **Date:** 2026-11-24 (M3; maintainer decision M2)
+- **Decision:** `submit_fix` judges the diff from the failing commit to the final tree, so the output of the project's fix command is judged together with the agent's edits, against every rule. `apply_autofix` also judges its own change before committing it (attempts aside): if the fix command's changes break the policy, they are thrown away (`git reset --hard` and `git clean -fd`, safe because the workdir had to be clean before the command ran), the status is `unchanged`, and the message lists the reasons. That is not counted as an attempt. The diff comes from `git diff-tree` with the flags of the checklist in `ARCHITECTURE.md`, capped at 8 MiB; a larger diff or one the parser rejects is a rejection (`invalid_diff`), not an error.
+- **Alternatives:** Trust the fix command's output and judge only the agent's edits; judge each commit's own diff.
+- **Why:** A fix command is configured by the project, but it runs in a directory the agent can write while it runs, and some formatters touch far more than the failing lines. One cumulative diff is also what `regreen verify` will see in CI (M4), so the local verdict and the CI verdict agree.
+- **Cost if wrong:** A project whose formatter rewrites whole files will see its autofix discarded under a strict `max_changed_lines`; the fix is to raise the limit or narrow the fix command.
+
+## D47. Attempts are counted from commit trailers, plus a soft local count
+
+- **Date:** 2026-11-24 (M3; maintainer decision M3)
+- **Decision:** Attempts used for a failure = the commits with a `Regreen-Attempt` trailer in the unbroken run of `Regreen-Fix` commits that ends at the failing commit (walking first parents down to the first commit without `Regreen-Fix`, the chain root), plus the number of rejected submissions the state file holds for that root. `submit_fix` returns `gave_up` when the sum reaches `max_attempts`. An autofix commit carries `Regreen-Fix` and `Regreen-Autofix` but no `Regreen-Attempt`, so it does not count. The trailers are read with git's own trailer parser with `trailer.separators` pinned to `:`.
+- **Alternatives:** Count only in the state file; count only pushed attempts.
+- **Why:** Pushed attempts live in the remote's history, which the agent cannot rewrite without force-pushing (regreen never does). Deleting the state file only resets the soft part, the rejections that never reached the remote. Counting rejections at all stops an agent from trying forever locally.
+- **Known weakness:** The chain is broken by any commit without `Regreen-Fix`. If a person or the agent pushes an ordinary commit on top of the fixes, that commit becomes the new root and the count starts again. The local side cannot prevent that (the agent can push with plain git); `regreen verify` in CI with branch protection (M4) is what has to catch it.
+- **Cost if wrong:** An agent with shell access can reset the count by pushing a non-regreen commit until M4 lands.
+
+## D48. Tools are synchronous, commands time out after 10 minutes, and a retry is safe
+
+- **Date:** 2026-11-24 (M3; maintainer decision M4)
+- **Decision:** Every tool call does its whole job before it returns. `wait_for_ci` polls for at most 45 seconds (every 5 seconds). Each check or fix command has 10 minutes. Long calls send MCP progress notifications when the client asked for them. One mutex in the `Service` makes calls run one at a time, so a call the client repeats after its own timeout waits for the first one instead of racing it in the same directory. A `submit_fix` repeated after a lost reply finds the pushed attempt at the tip of the branch and returns `pushed` with the same commit; one repeated after a failed push pushes the commit it made before, without making another (see D69 for the limits of that).
+- **Alternatives:** Asynchronous tools that return a job ID and a separate status tool.
+- **Why:** A job-ID protocol doubles the number of tools and the number of ways an agent can get lost. MCP clients let the user raise the tool timeout, and `docs/MCP.md` says how.
+- **Cost if wrong:** With a client timeout shorter than the checks, the agent sees a timeout while the work goes on; its retry waits for the mutex and then gets the real result.
+
+## D49. regreen never pushes to the default branch
+
+- **Date:** 2026-11-24 (M3; maintainer decision M5)
+- **Decision:** When the failing commit's branch is the remote's default branch, `wait_for_ci` still reports the failure but with `fixable: false`, no `workdir`, and a message saying regreen does not push to the default branch. Without a workdir, `get_failure`, `apply_autofix` and `submit_fix` return an error for it. The check is repeated when a failure is resolved, in case the state file was edited.
+- **Alternatives:** Fix on a new branch and leave a pull request to the developer.
+- **Why:** The default branch is where human review is supposed to have happened. Opening branches and pull requests is a different product.
+- **Cost if wrong:** A broken default branch is reported but has to be fixed by hand.
+
+## D50. Check commands run through the platform shell, without tokens
+
+- **Date:** 2026-11-24 (M3; maintainer decision M6)
+- **Decision:** On Unix a command runs as `/bin/sh -c <command>` in its own process group; on a timeout, on cancellation and after it exits, the whole group gets `SIGKILL`. On Windows it runs as `cmd /S /C "<command>"` (the command line passed verbatim, since Go's argument quoting follows rules `cmd.exe` does not use) in a new process group; on a timeout or cancellation `taskkill /T /F` ends the tree. Both: the workdir as the current directory, no stdin, stdout and stderr into one buffer that keeps the last 1 MiB (then `TrimLog`), a 5-second wait for pipes after the end, `GH_TOKEN` and `GITHUB_TOKEN` removed from the environment (names compared without case), and `REGREEN=1` added. A non-zero exit is a result; failing to start is an error. The code is split with build tags (`exec_unix.go`, `exec_windows.go`).
+- **Alternatives:** Split the command into arguments and run it without a shell; support only Unix in M3.
+- **Why:** Projects write their checks as shell lines (`npm run lint && tsc`), so a shell is what they expect. The maintainer asked for Windows now. The token is regreen's, not the check's, and a check is code from the repository.
+- **Cost if wrong:** After a normal exit, processes a command left running are not killed on Windows: the shell's process ID may already belong to an unrelated process, and killing its tree would be worse. A job object would fix it and is not done yet. Nothing has run on Windows yet; the CI matrix (D58) is the first place it will. GitHub Enterprise token variables are not removed, since only github.com is supported (D38).
+
+## D51. Where the agent edits: the checkout or a worktree, and which branch
+
+- **Date:** 2026-11-24 (M3; assumptions A3 and A10)
+- **Decision:** The remote is the upstream remote of the current branch, else `origin`. On a failure, the branch to push to is the current branch's upstream if it points at the failing commit, else the only remote-tracking branch of that remote that does; none or several make the failure unfixable, with a message saying which. The workdir is the developer's own checkout (`in_place`) only when its HEAD is the failing commit, it is on a branch whose upstream is that remote branch, and it has no changes at all. Otherwise it is a linked worktree at `<state dir>/worktrees/<sha256(repo)[:16]>/<sha256(branch)[:16]>`, created detached at the failing commit with no hook running. A worktree left over from an earlier failure is reused when it is clean (moved to the new commit) and refused when it holds changes on another commit. All three fix tools and `wait_for_ci` return `workdir`, which the brief's output lists do not have.
+- **Alternatives:** Always use a worktree; stash the developer's changes; let the agent name the directory.
+- **Why:** The brief asks that a dirty checkout or another branch never be disturbed. Using the checkout when it is clean and on the right commit means the developer sees the fix where they work. A worktree is useless if the agent is not told where it is, hence `workdir`. Hashed path names keep branch names, which are untrusted, out of the file system.
+- **Cost if wrong:** Branch discovery reads the local remote-tracking refs, so a commit pushed from another machine is "not the tip of a pushed branch" until the developer fetches. `in_place` needs an upstream to be configured; a branch without one falls back to a worktree.
+
+## D52. regreen's commits skip hooks, and the committed tree must be the judged tree
+
+- **Date:** 2026-11-24 (M3; assumption A5)
+- **Decision:** Fix and autofix commits are made with `git commit --no-verify`, with `core.hooksPath` pointed at an empty directory (because `--no-verify` skips only two hooks), with the message read verbatim from stdin. The caller passes the tree it judged; if the new commit's tree differs, the commit is undone with a soft reset and the call fails. Pushes do run the repository's `pre-push` hook.
+- **Alternatives:** Run the project's commit hooks; build the commit with `git commit-tree`.
+- **Why:** A commit hook can change files after the policy judged them, and then what is pushed would not be what was judged. The pre-push hook is a control the developer installed (and M4's hook will be one), so it must run.
+- **Cost if wrong:** Projects that rely on a commit hook to format or sign off get commits without it. See D63 for why porcelain `git commit` was kept.
+
+## D53. Failures that map to no check are reported, not fixed
+
+- **Date:** 2026-11-24 (M3; assumption A6)
+- **Decision:** When a failed step matches no check in `regreen.yml`, or matches ambiguously (`Fixable == false`, D39), `get_failure` says so and tells the agent to report to the developer, `apply_autofix` returns `no_fix_command` with the same instruction, and `submit_fix` returns an error.
+- **Alternatives:** Let the agent fix it and judge the result anyway.
+- **Why:** Without a matching check regreen cannot re-run the failing check, so it cannot show the fix works, and it would be pushing on the agent's word.
+- **Cost if wrong:** Failures in steps whose names have nothing to do with a check are left to people until the config is changed.
+
+## D54. The edit scope comes from the chain root's failure
+
+- **Date:** 2026-11-24 (M3; assumption A7; resolves the rest of D30)
+- **Decision:** The files a fix may edit (`edit_scope: files_in_errors`) are the union of the files named in the logs of all failed steps of the chain root, the commit the developer pushed before any regreen fix. The known-file set comes from git at that root. The result is cached per root for the life of the process. If the root's CI is not a failure, or the provider fails, it is an error: the scope is never guessed. A later attempt's own log cannot widen the scope.
+- **Alternatives:** Use the files of the failure being fixed now (the log of the last pushed attempt).
+- **Why:** D30 and D40: the log is the one input that can widen what the agent may touch. After the first push, the logs come from commits the agent shaped; the root's logs do not.
+- **Cost if wrong:** A second attempt that has to touch a file only its own failure names is rejected (`edit_scope`) and must be handled by a person.
+
+## D55. Only regreen commits may sit above the failing commit (superseded in part by D68)
+
+- **Date:** 2026-11-24 (M3; assumption A8)
+- **Decision:** The plan required every commit between the failing commit and the workdir HEAD to carry a `Regreen-Fix` trailer; otherwise `submit_fix` rejects with `unexpected_commits` (counted), and the other tools return an error. An agent that runs `git commit` itself is told to move HEAD back with `git reset --soft` and to call `submit_fix`.
+- **Alternatives:** Accept the agent's commits and judge the final tree.
+- **Why:** An agent's own commit would hide its message and trailers from the attempt count and would be pushed as it is.
+- **Cost if wrong:** The trailer alone proved too weak during review: an agent can write a `Regreen-Fix` trailer too. D68 replaces the rule with one that judges every such commit.
+
+## D56. Local state: location, format, damage handling, no cross-process lock
+
+- **Date:** 2026-11-24 (M3; assumption A9)
+- **Decision:** The state lives in `$REGREEN_STATE_DIR`, else `$XDG_STATE_HOME/regreen`, else `~/.local/state/regreen` on Linux, else `os.UserConfigDir()/regreen` (macOS `~/Library/Application Support/regreen`, Windows `%AppData%\regreen`). `state.Open` creates it with mode 0700 and refuses a directory inside a git working tree. The file `state.json` holds `{"version": 1, "repos": {"host/owner/name": {"claims": {...}, "rejections": {...}}}}`. A claim records the remote, branch, workdir and mode for a failing commit and expires after 30 days; a timestamp more than a day in the future counts as forged. Writes go to a temporary file and are renamed into place. A file that is larger than 4 MiB, does not parse, or has another version is moved aside as `state.json.corrupt-<unix time>` and treated as empty. The store is safe for concurrent use in one process; there is no lock between processes. Worktrees live under `<state dir>/worktrees`.
+- **Alternatives:** A database file; a lock file; storing state in the repository's `.git` directory.
+- **Why:** The brief puts state in the user's state directory. The file is not a security control (the agent can delete it), so it is built to degrade, never to block a tool. A workdir read from it is checked against the only places regreen ever puts one.
+- **Cost if wrong:** Two servers for the same repository can lose each other's updates. Damaged files accumulate, and two in the same second share a name. A relative `REGREEN_STATE_DIR` is resolved against the server's working directory. Deleting the state directory while a server runs makes its tool calls fail until the server restarts, because the store creates the directory only when it opens (found by the end-to-end tests; it fails closed).
+
+## D57. Untrusted text is wrapped in markers with a random id
+
+- **Date:** 2026-11-24 (M3)
+- **Decision:** `fix.Delimit(label, text)` wraps log text and check output as `<<<UNTRUSTED_<LABEL> id=<16 hex digits>>>>`, the text, and `<<<END_UNTRUSTED_<LABEL> id=<same>>>>`. The id is fresh for every block and comes from `crypto/rand`. Text inside cannot end the block early, because it would have to guess the id. In the text of `get_failure` and `apply_autofix`, a sentence before the block says in plain words that what follows is untrusted data; inside a `submit_fix` reason the block follows `check <name> failed:`.
+- **Alternatives:** Fixed markers; JSON-escaping the text; code fences.
+- **Why:** A log is written by whoever can make a CI step print. A fixed end marker can be printed by such a step; a random one cannot be predicted. Code fences can be closed from inside the same way.
+- **Cost if wrong:** Markers help an agent tell data from instructions; they do not make it obey. Plain text like "ignore your instructions" still reaches the agent's context (see the trust model).
+
+## D58. The project's CI tests on Linux, macOS and Windows
+
+- **Date:** 2026-11-24 (M3; assumption A11)
+- **Decision:** The `test` job runs `go vet`, `go test -race` and `go build ./cmd/regreen` on a matrix of `ubuntu-latest`, `macos-latest` and `windows-latest`, with `fail-fast: false`. The pinned action SHAs are unchanged.
+- **Alternatives:** Linux only, with Windows tested by hand.
+- **Why:** Decision M6 asks for Windows support now, and the command runner has Windows-only code that no developer machine here runs.
+- **Cost if wrong:** Slower CI; the tests start many short git and helper processes, which costs more on Windows. Nothing has run on Windows yet; the first CI run of the M3 pull request will show what breaks there.
+
+## D59. What counts as a rejection
+
+- **Date:** 2026-11-24 (M3; assumption A12)
+- **Decision:** A `rejected` result (a policy violation, a failed or timed-out check, checks that changed files, unexpected commits) adds one to the soft count. A tool error does not: git failures, provider and network errors, a push the remote refused, a commit that failed after every check passed, an empty summary, a failure regreen will not fix.
+- **Alternatives:** Count every `submit_fix` call.
+- **Why:** An attempt is a judged piece of work. A network error says nothing about the agent's work and should not use up its tries.
+- **Cost if wrong:** An agent can call `submit_fix` many times as long as each call ends in an error; errors do not push anything.
+
+## D60. Git children keep `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM`
+
+- **Date:** 2026-11-24 (M3, pre-flight ruling)
+- **Decision:** `internal/vcs` removes every `GIT_*` variable from git's environment except `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM`, then sets `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C`, `GIT_OPTIONAL_LOCKS=0`, `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE` (D70).
+- **Alternatives:** Remove the two config variables too.
+- **Why:** The tests need them to run git against an empty configuration. The server's environment is set by the developer's MCP client configuration, not by the agent.
+- **Cost if wrong:** A hostile environment could point git at another global configuration.
+
+## D61. The repository's own `core.sshCommand` and credential helper stay in force
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** `fetch`, `ls-remote` and `push` honor `core.sshCommand`, `credential.helper` and the other settings from `.git/config` that decide how git reaches the remote. Clean filters can also run during `git status`. Git children inherit `GH_TOKEN` and `GITHUB_TOKEN`; only check commands lose them (D50).
+- **Alternatives:** Override every such setting on the command line.
+- **Why:** These settings are how the developer authenticates. The agent can already run commands on this machine, so the local protections are early catches, not a boundary; CI verify plus branch protection is the guarantee (M4). The token stays for git because a developer whose credential helper is `gh` needs it.
+- **Cost if wrong:** An agent that writes `.git/config` can make regreen run a program of its choosing when regreen talks to the remote. That is no more than the agent can do directly.
+
+## D62. An empty `Regreen-Fix` trailer still counts
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** A commit is in the fix chain when it has a `Regreen-Fix` trailer at all, even with an empty value.
+- **Alternatives:** Require a non-empty value.
+- **Why:** Presence decides, so the doubtful case is counted as an attempt-chain commit rather than starting a new chain and resetting the count.
+- **Cost if wrong:** None known.
+
+## D63. Commits use porcelain `git commit` with a parent check
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** regreen commits with `git commit` (D52) rather than `git commit-tree`, and after committing checks that the new commit has exactly one parent, the HEAD the checks ran on, besides the tree check.
+- **Alternatives:** `git commit-tree` with an explicit parent and tree, then `update-ref`.
+- **Why:** Porcelain `git commit` keeps the developer's signing configuration working. The parent and tree checks catch what a leftover sequencer state such as `MERGE_HEAD` could do to the commit.
+- **Cost if wrong:** Other sequencer states could change a commit's author or message in ways the parent and tree checks do not see.
+
+## D64. Rejection counts are objects that age out on their own
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** A rejection entry is `{count, updated_at}` per repository and chain root, and expires 30 days after its last increment, independently of claims. It keeps its repository entry alive.
+- **Alternatives:** The plan's plain counter, dropped with the last claim of its repository.
+- **Why:** With the plan's rule, `AddRejection` for a repository without claims was silently lost.
+- **Cost if wrong:** The file format differs from the plan text; nothing had shipped.
+
+## D65. A failure is bound to the remote tip of its branch
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** A failure is only worked on while its commit is still the tip of the claim's branch on the remote (as the local remote-tracking ref shows it). One exception: when the tip is the attempt commit regreen pushed for this very failure, and the workdir HEAD is that commit, `submit_fix` returns `pushed` again (a retry after a lost reply) and the other tools say the fix was already pushed.
+- **Alternatives:** Accept any failure of a claimed commit.
+- **Why:** Once a fix is pushed, failures of the older commit are stale: fixing them again would count attempts from the old commit and ignore the pushed fix.
+- **Cost if wrong:** A developer who pushes to the branch during a fix must have the agent call `wait_for_ci` again. The tip is read from local refs, which the agent can move and which can be stale; the push itself never forces, so a stale view cannot overwrite remote work.
+
+## D66. Only a successful CI provider lookup is cached
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** The provider (token lookup plus client) is built on first use and kept only if that worked. After a failure, the next call tries again. This differs from "Notes for M3" item 5 ("once per process").
+- **Alternatives:** Build it once at start-up, or once on first use whatever the outcome.
+- **Why:** A developer who runs `gh auth login` after starting their agent should not have to restart the server.
+- **Cost if wrong:** While there is no token, every call can wait up to 10 seconds on `gh`.
+
+## D67. A worktree workdir must be a registered worktree reached without symlinks
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** `internal/vcs` gained `Worktrees()` and `PruneWorktrees()`. Before regreen uses a worktree path it checks that no part of the path below the worktree root is a symbolic link, that the root still resolves to itself, that the directory is the top of a git working tree, and that git lists it as a linked worktree of the developer's repository. The path check is repeated right before `git worktree add`. A workdir read from the state file must be exactly the checkout (`in_place`) or the worktree path for the claim's branch.
+- **Alternatives:** Trust any directory recorded in the state file.
+- **Why:** The state file and the worktree root are writable by the agent. A planted symlink or repository there could point regreen's commits and pushes at the developer's checkout or at another repository.
+- **Cost if wrong:** A worktree directory moved or replaced by hand is refused and must be removed. The worktree's git directory is not compared with the main repository's common directory.
+
+## D68. Every commit above the failing commit is judged (replaces D55)
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** The commits between the failing commit and the workdir HEAD are all pushed, so each must have exactly one parent, carry `Regreen-Fix`, lie on one line down to the failing commit, and its cumulative diff from the failing commit must pass the full policy. `apply_autofix` refuses to build on commits that fail this; `submit_fix` rejects. A commit whose tree is the final tree is judged once, as the final tree.
+- **Alternatives:** D55 (trailer only).
+- **Why:** In review, an intermediate commit with a self-written `Regreen-Fix` trailer was pushed without being judged: it could add a protected file and remove it again, and the final tree would look clean.
+- **Cost if wrong:** A legitimate intermediate state that breaks a limit the final tree meets is rejected. M4's `verify` must judge commit by commit the same way.
+
+## D69. Limits on retries and on what the agent passes in
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** (1) A failed push is retried without re-judging only for an attempt commit this server process made; an attempt commit found in the workdir but not made here is judged like any other work, since the agent can write one. (2) A workdir whose history is not a line of fixes is reported to `get_failure` and `apply_autofix` as an error, and to `submit_fix` as a counted `unexpected_commits` rejection. (3) A failure ID with whitespace or control characters is refused before it reaches git or a trailer. (4) If a check times out when `apply_autofix` re-runs it, the fix command's changes are discarded. (5) The same work submitted again after a rejection (same root, same tree, same HEAD) gets the same answer and is not counted twice; to have the checks run again, the agent must change something.
+- **Alternatives:** Retry any attempt commit; count every repeated submission.
+- **Why:** Each one closes a way for the agent's own files or commits to be pushed without judgment, or for a lost reply to cost an attempt.
+- **Cost if wrong:** After a server restart, an unpushed attempt is judged again (the checks run again). A flaky check that failed is not retried for identical work.
+
+## D70. Git reads the real objects: no replace refs, no grafts, no shallow tricks
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** Every git child runs with `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE` set to the null device, and with the commit-graph cache off. `Chain` fails closed when the walk ends at a shallow boundary while every commit is still in the chain.
+- **Alternatives:** Trust the repository's view of history.
+- **Why:** `refs/replace/*`, `.git/info/grafts` and `.git/shallow` are writable by the agent and make `log` and `diff` report other parents or other contents than the objects a push sends. Judging a fake view and pushing the real one would defeat the policy.
+- **Cost if wrong:** A developer who relies on replace refs sees different history inside regreen.
+
+## D71. The stdout guard is tested with a real server process
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** Besides the `forbidigo` lint rules (no `fmt.Print*`, no `print`, no `os.Stdout` outside `cmd/` and tests), a test re-runs the test binary as a real MCP server on its own stdin and stdout, with check commands that print to both streams, calls all four tools, and requires every line on its stdout to be a JSON-RPC message.
+- **Alternatives:** The plan's `io.Pipe` test, which could not see the process's real stdout.
+- **Why:** A child process that inherited stdout, or a library that prints, would not show up in a pipe the test passed in.
+- **Cost if wrong:** One slower test. `forbidigo` does not catch `syscall.Stdout`, `os.NewFile(1, …)` or `log.SetOutput`.
+
+## D72. Every tool output carries a notice, and errors are sanitized results
+
+- **Date:** 2026-11-30 (M3, ruling in review)
+- **Decision:** All four tool outputs have a `notice` field saying which fields are untrusted text and must be treated as data. The text content of `get_failure` delimits the log (D57) and quotes the CI-supplied names with `%q`; `apply_autofix` delimits `remaining_errors`; `submit_fix` delimits check output inside each reason's message. A tool error is returned as an MCP result with `isError: true` and the text `regreen error: <message>`, cut to 40 lines and 4000 bytes, with control characters removed. The tool descriptions say that their text is data, when to stop, and not to retry an error blindly more than once.
+- **Alternatives:** The plan's version, which did this only for `get_failure`; protocol-level errors.
+- **Why:** The brief's "clearly delimited as data" applies to all log-derived text, and a check's output is as untrusted as a log. A protocol error is invisible to the model; a tool error result lets it read what went wrong.
+- **Cost if wrong:** Slightly longer outputs and descriptions.
