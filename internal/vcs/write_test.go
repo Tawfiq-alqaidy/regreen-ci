@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -54,6 +55,21 @@ func writeHook(t *testing.T, tr *testRepo, name, body string) {
 	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil { //nolint:gosec // G306: hooks must be executable
 		t.Fatal(err)
 	}
+}
+
+// requireHookRan is the positive control of a no-hooks test: the hook must
+// have run for a plain git command, or the absence of its marker later
+// proves nothing. Outside Windows that is a test failure; on Windows (where
+// running a shell hook depends on the Git installation) the test is skipped.
+func requireHookRan(t *testing.T, marker string) {
+	t.Helper()
+	if _, err := os.Stat(marker); err == nil {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("hooks do not run on this platform")
+	}
+	t.Fatal("positive control: the hook did not run for a plain git command")
 }
 
 func TestStageAllAndWriteTree(t *testing.T) {
@@ -155,9 +171,7 @@ func TestCommitRunsNoHooks(t *testing.T) {
 	tr.Write("control.txt", "c\n")
 	tr.Git("add", "control.txt")
 	tr.Git("commit", "-q", "-m", "control")
-	if _, err := os.Stat(marker); err != nil {
-		t.Skip("hooks do not run on this platform")
-	}
+	requireHookRan(t, marker)
 	for _, h := range hooks {
 		if err := os.Remove(filepath.Join(tr.Dir, ".git", "hooks", h)); err != nil {
 			t.Fatal(err)

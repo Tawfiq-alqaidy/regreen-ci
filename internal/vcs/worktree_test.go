@@ -127,6 +127,12 @@ func TestAddWorktreeRunsNoHooks(t *testing.T) {
 	base := mustHead(t, r)
 	marker := filepath.Join(t.TempDir(), "ran")
 	writeHook(t, tr, "post-checkout", "echo x > '"+filepath.ToSlash(marker)+"'")
+	// Positive control: a plain git worktree add runs the hook here.
+	tr.Git("worktree", "add", "-q", "--detach", filepath.Join(t.TempDir(), "control"), base)
+	requireHookRan(t, marker)
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := r.AddWorktree(context.Background(), filepath.Join(t.TempDir(), "wt"), base); err != nil {
 		t.Fatal(err)
 	}

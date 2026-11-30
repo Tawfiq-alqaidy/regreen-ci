@@ -146,8 +146,10 @@ func TestParseLogRejectsMalformed(t *testing.T) {
 	if _, err := parseLog("abc\x00def\x00"); err == nil {
 		t.Error("field count not a multiple accepted")
 	}
-	if _, err := parseLog("nothex\x00\x00\x00\x00\x00"); err == nil {
-		t.Error("bad hash accepted")
+	// Six fields (one record, with the trailing NUL git prints), so the
+	// field count passes and the hash check is what refuses it.
+	if _, err := parseLog("nothex\x00\x00\x00\x00\x00\x00"); err == nil || !strings.Contains(err.Error(), "unexpected commit name") {
+		t.Errorf("bad hash: err = %v", err)
 	}
 	if c, err := parseLog(""); err != nil || c != nil {
 		t.Errorf("empty = %v, %v", c, err)
