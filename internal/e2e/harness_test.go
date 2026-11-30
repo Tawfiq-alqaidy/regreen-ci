@@ -30,10 +30,14 @@ import (
 // the same on Linux, macOS and Windows: no sh, grep or sed.
 const helperArg = "regreen-e2e-helper"
 
-// TestMain runs a helper command when asked to, and otherwise points git at
-// an empty global and system configuration so that no test reads the
-// developer's own git settings.
+// TestMain runs a helper command or the regreen stand-in when asked to, and
+// otherwise points git at an empty global and system configuration so that
+// no test reads the developer's own git settings, and puts the regreen
+// stand-in on PATH for the pre-push hook scenarios.
 func TestMain(m *testing.M) {
+	if isStandIn() {
+		os.Exit(runStandIn(os.Args[1:]))
+	}
 	if len(os.Args) > 2 && os.Args[1] == helperArg {
 		os.Exit(runHelper(os.Args[2], os.Args[3:]))
 	}
@@ -47,6 +51,9 @@ func TestMain(m *testing.M) {
 	}
 	_ = os.Setenv("GIT_CONFIG_GLOBAL", empty)
 	_ = os.Setenv("GIT_CONFIG_SYSTEM", empty)
+	if err := putStandInOnPath(dir); err != nil {
+		panic(err)
+	}
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
@@ -280,6 +287,7 @@ type env struct {
 	origin   string // the bare remote
 	dev      string // the developer's clone
 	stateDir string
+	sshCmd   string // core.sshCommand that serves remoteURL from the bare remote
 	ci       *fakeCI
 	session  *mcp.ClientSession
 }
@@ -319,7 +327,7 @@ func newEnv(t *testing.T, config string) *env {
 	git(t, dev, "commit", "-q", "-m", "initial")
 	git(t, dev, "push", "-q", "-u", "origin", "main")
 
-	e := &env{t: t, origin: origin, dev: dev, stateDir: filepath.Join(root, "state"), ci: newFakeCI()}
+	e := &env{t: t, origin: origin, dev: dev, stateDir: filepath.Join(root, "state"), sshCmd: sshCmd, ci: newFakeCI()}
 	e.connect()
 	return e
 }
