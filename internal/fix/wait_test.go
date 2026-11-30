@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -735,5 +736,66 @@ func TestWaitForCIRecreatesAHandDeletedWorktree(t *testing.T) {
 	}
 	if h := runGit(t, second.Workdir, "rev-parse", "HEAD"); h != c {
 		t.Fatalf("HEAD %s", h)
+	}
+}
+
+// The state directory, worktree root included, is deleted while the
+// server runs: a failure that needs a worktree still gets one, on this call
+// and the next.
+func TestWorktreeRootIsCreatedAgainAfterTheStateDirIsDeleted(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, defaultConfig)
+	c := tr.FailingCommit("feature")
+	tr.Write("README.md", "dirty\n")
+	e := newTestEnv(t, tr)
+	e.prov.fail(c, []ci.FailedStep{failedStep("lint-1", "lint", "Run golangci-lint run")})
+	if err := os.RemoveAll(e.stateDir); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		res, err := e.svc.WaitForCI(context.Background(), c)
+		if err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+		if !res.Fixable || res.Workdir == "" || sameDir(t, res.Workdir, tr.Dir) {
+			t.Fatalf("call %d: %+v", i, res)
+		}
+	}
+	st, err := os.Stat(e.svc.o.WorktreeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0o700 {
+		t.Fatalf("worktree root mode %v", st.Mode().Perm())
+	}
+}
+
+// A worktree root that would be created again inside a git working tree
+// is refused, nothing is created, and the message sends the agent to the
+// developer instead of telling it to remove anything.
+func TestWorktreeRootIsNotCreatedAgainInsideARepository(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t, defaultConfig)
+	c := tr.FailingCommit("feature")
+	tr.Write("README.md", "dirty\n")
+	// The state store refuses a directory inside a repository on its own,
+	// so the worktree root here lives elsewhere.
+	parent := filepath.Join(t.TempDir(), "parent")
+	e := newTestEnv(t, tr, func(o *Options) { o.WorktreeRoot = filepath.Join(parent, "worktrees") })
+	e.prov.fail(c, []ci.FailedStep{failedStep("lint-1", "lint", "Run golangci-lint run")})
+	if err := os.RemoveAll(e.svc.o.WorktreeRoot); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, parent, "init", "-q")
+	res, err := e.svc.WaitForCI(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Fixable || res.Workdir != "" || !strings.Contains(res.Message, "git working tree") ||
+		!strings.Contains(res.Message, "report") || strings.Contains(res.Message, "remove it") {
+		t.Fatalf("result %+v", res)
+	}
+	if _, err := os.Stat(e.svc.o.WorktreeRoot); err == nil {
+		t.Fatal("the worktree root was created inside a repository")
 	}
 }

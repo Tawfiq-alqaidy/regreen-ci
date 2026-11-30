@@ -310,13 +310,25 @@ var errNotAWorktree = errors.New("is not a worktree regreen created for this rep
 // worktree root on the way to path, existing parts only, and a root that
 // no longer resolves to itself (it, or a directory above it, was replaced
 // by a symlink after New). Without it, a symlink planted at the path could
-// point git at the developer's own checkout or at any other directory.
+// point git at the developer's own checkout or at any other directory. A
+// root that no longer exists is created again (createWorktreeRoot) and must
+// then resolve to itself like any other.
 func (s *Service) checkWorktreePath(path string) error {
 	rel, err := filepath.Rel(s.o.WorktreeRoot, path)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("%s is not below the worktree root", path)
 	}
-	if resolved, err := filepath.EvalSymlinks(s.o.WorktreeRoot); err != nil {
+	resolved, err := filepath.EvalSymlinks(s.o.WorktreeRoot)
+	if errors.Is(err, fs.ErrNotExist) {
+		// The state directory (and the root with it) can be deleted while
+		// the server runs; the state store creates its own directory again
+		// (D74), and the root is created again the same way.
+		if err := createWorktreeRoot(s.o.WorktreeRoot); err != nil {
+			return err
+		}
+		resolved, err = filepath.EvalSymlinks(s.o.WorktreeRoot)
+	}
+	if err != nil {
 		return fmt.Errorf("resolve the worktree root: %w", err)
 	} else if resolved != s.o.WorktreeRoot {
 		return fmt.Errorf("the worktree root %s now resolves to %s", s.o.WorktreeRoot, resolved)
@@ -336,6 +348,48 @@ func (s *Service) checkWorktreePath(path string) error {
 		}
 	}
 	return nil
+}
+
+// createWorktreeRoot creates root again (mode 0700) after it was deleted,
+// unless it would be inside a git working tree: the same rule the state
+// store applies to its directory, so that worktrees never end up inside a
+// repository. The caller checks that the new root resolves to itself.
+func createWorktreeRoot(root string) error {
+	if top, found := enclosingWorkTree(root); found {
+		return fmt.Errorf("the worktree root %s no longer exists and would be created again inside the git working tree %s", root, top)
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return fmt.Errorf("create the worktree root again: %w", err)
+	}
+	return nil
+}
+
+// enclosingWorkTree looks for a .git entry (a directory, or a file for
+// worktrees and submodules) in the nearest existing ancestor of p, resolved,
+// and every directory above it.
+func enclosingWorkTree(p string) (string, bool) {
+	dir := p
+	for {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = resolved
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	for {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return dir, true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
 }
 
 // checkExistingWorktree checks that path, which exists, is a linked

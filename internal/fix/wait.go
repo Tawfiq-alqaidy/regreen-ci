@@ -286,7 +286,7 @@ func (s *Service) canFixInPlace(ctx context.Context, remote, branch, commit stri
 // another repository, a plain directory) is refused and left alone.
 func (s *Service) prepareWorktree(ctx context.Context, t target, branch, path, commit string) (refusal string, _ error) {
 	if err := s.checkWorktreePath(path); err != nil {
-		return "The worktree path is unsafe (" + err.Error() + "); remove it and call wait_for_ci again.", nil
+		return unsafeWorktreePath(err), nil
 	}
 	if err := s.o.Repo.EnsureCommit(ctx, t.remote, branch, commit); err != nil {
 		return "", fmt.Errorf("fetch %s: %w", commit, err)
@@ -301,7 +301,7 @@ func (s *Service) prepareWorktree(ctx context.Context, t target, branch, path, c
 		// Checked again right before git creates the path: the fetch above
 		// can take long enough for a symlink to be planted meanwhile.
 		if err := s.checkWorktreePath(path); err != nil {
-			return "The worktree path is unsafe (" + err.Error() + "); remove it and call wait_for_ci again.", nil
+			return unsafeWorktreePath(err), nil
 		}
 		if _, err := s.o.Repo.AddWorktree(ctx, path, commit); err != nil {
 			return "", fmt.Errorf("create a worktree at %s: %w", path, err)
@@ -313,7 +313,8 @@ func (s *Service) prepareWorktree(ctx context.Context, t target, branch, path, c
 	}
 	if err := s.checkExistingWorktree(ctx, path); err != nil {
 		if errors.Is(err, errNotAWorktree) {
-			return "The directory " + path + " is not a worktree regreen created for this repository; remove it and call wait_for_ci again.", nil
+			return "The directory " + path + " is not a worktree regreen created for this repository, so regreen will not use it. " +
+				"Do not remove or change it yourself; report this to the developer.", nil
 		}
 		return "", err
 	}
@@ -351,6 +352,14 @@ func (s *Service) prepareWorktree(ctx context.Context, t target, branch, path, c
 		return "", fmt.Errorf("make the worktree %s a full checkout: %w", path, err)
 	}
 	return "", nil
+}
+
+// unsafeWorktreePath is the refusal for a worktree path regreen will not
+// use. Whatever is wrong there is for the developer to look at: the agent
+// is never told to remove anything.
+func unsafeWorktreePath(err error) string {
+	return "The worktree path is unsafe (" + err.Error() + "), so regreen will not use it. " +
+		"Do not remove or change anything there yourself; report this to the developer."
 }
 
 // cleanUpWorktree removes the worktree regreen made for commit once CI

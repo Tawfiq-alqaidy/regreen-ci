@@ -159,6 +159,25 @@ func TestDeletingStateDoesNotResetPushedAttempts(t *testing.T) {
 		}
 		expectGaveUp(t, e, last)
 	})
+
+	t.Run("state directory deleted, same server, worktree mode", func(t *testing.T) {
+		t.Parallel()
+		e, last := exhaustAttempts(t)
+		// A dirty developer tree makes the next fix use a worktree under the
+		// state directory, which is deleted with it.
+		writeFile(t, e.dev, "README.md", "the developer's own work\n")
+		if err := os.RemoveAll(e.stateDir); err != nil {
+			t.Fatal(err)
+		}
+		work := e.failure(last)
+		if inside(t, work, e.dev) {
+			t.Fatalf("workdir %s is the developer's checkout", work)
+		}
+		expectGaveUp(t, e, last)
+		if b, err := os.ReadFile(filepath.Join(e.dev, "README.md")); err != nil || string(b) != "the developer's own work\n" {
+			t.Fatalf("README.md = %q, %v", b, err)
+		}
+	})
 }
 
 // exhaustAttempts pushes two fix attempts (max_attempts is 2) for a lint
