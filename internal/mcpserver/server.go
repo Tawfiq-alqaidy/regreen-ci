@@ -242,9 +242,10 @@ func getFailure(f Fixer) mcp.ToolHandlerFor[failureInput, failureOutput] {
 
 // failureText renders the human-readable form of a failure: a short header
 // with the CI-supplied names quoted, the log lines inside a delimited block,
-// then the rules as data and the core's own next step. The adapter decides
-// nothing about what happens next; the core's message does, so the two can
-// never disagree. File names come from CI error lines, so they are quoted too.
+// then the rules as data and the core's own message, which says what to do
+// next. The adapter decides nothing about what happens next; the core's
+// message does, so the two can never disagree. File names come from CI error
+// lines, so they are quoted too.
 func failureText(o failureOutput) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Failed check %q (command %q) on commit %s; workflow %q, job %q, step %q.\n",
@@ -262,13 +263,15 @@ func failureText(o failureOutput) string {
 		fmt.Fprintf(&b, "Make all edits inside %q.\n", o.Workdir)
 	}
 	if o.Message != "" {
-		fmt.Fprintf(&b, "Next: %s\n", o.Message)
+		// The core's message already says what to do next (with its own
+		// "Next:"), so it is printed as it is.
+		b.WriteString(o.Message + "\n")
 	}
 	return b.String()
 }
 
 // autofixText renders an autofix outcome that left errors: the status, the
-// check's output as delimited data, then the core's message.
+// check's output as delimited data, then the core's message as it is.
 func autofixText(o autofixOutput) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Autofix of check %q: %s.\n", o.Check, o.Status)
@@ -279,7 +282,9 @@ func autofixText(o autofixOutput) string {
 		b.WriteString("The output was truncated.\n")
 	}
 	if o.Message != "" {
-		fmt.Fprintf(&b, "Next: %s\n", o.Message)
+		// The core's message already says what to do next (with its own
+		// "Next:"), so it is printed as it is.
+		b.WriteString(o.Message + "\n")
 	}
 	return b.String()
 }
