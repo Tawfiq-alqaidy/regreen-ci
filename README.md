@@ -6,14 +6,14 @@ A failing CI is CI doing its job. regreen does not try to make the pipeline gree
 
 ## Status
 
-Early development. Milestones M0 to M2 are done. M0 is the scaffold: the binary builds and prints help and its version. M1 loads `regreen.yml` and the user config and decides whether a diff follows the rules. M2 adds a GitHub Actions adapter (the CI result for a commit, and the log of a failed step) and a failure model (a trimmed, sanitized excerpt, the known files it names, and the configured check it maps to). All of it is tested library code: no command uses it yet, so the binary still does nothing beyond help and version.
+Early development. Milestones M0 to M2 are done and M3 is built, pending review. M0 is the scaffold: the binary builds and prints help and its version. M1 loads `regreen.yml` and the user config and decides whether a diff follows the rules. M2 adds a GitHub Actions adapter (the CI result for a commit, and the log of a failed step) and a failure model (a trimmed, sanitized excerpt, the known files it names, and the configured check it maps to). M3 adds `regreen mcp`, an MCP server your coding agent calls when CI fails: it hands over the failure, runs the project's own fix command, and validates the agent's edits against the rules and every configured check before it commits and pushes. The CI-side enforcement (`regreen verify`, branch protection) is M4; until then the local checks are early catches, not a guarantee.
 
 | Milestone | Delivers | State |
 |---|---|---|
 | M0 | Scaffold: module, CLI skeleton, lint, CI, docs | done |
 | M1 | Config loading and the policy engine | done |
-| M2 | GitHub Actions adapter and the failure model | done, pending review |
-| M3 | MCP server (`regreen mcp`) | planned |
+| M2 | GitHub Actions adapter and the failure model | done |
+| M3 | MCP server (`regreen mcp`): the fix loop over git, worktrees and local state | built, pending review |
 | M4 | Enforcement: `regreen verify`, `regreen init`, pre-push hook | planned |
 | M5 | Presets: JavaScript/TypeScript, Laravel, Flutter | planned |
 | M6 | Watcher (`regreen watch`) | planned |
@@ -39,14 +39,26 @@ make build          # writes bin/regreen
 make check          # vet, lint, tests
 ```
 
+## Try it
+
+Build `regreen`, put it on your `PATH`, merge a `regreen.yml` into your default branch ([CONFIG.md](docs/CONFIG.md)), and register the server with your coding agent:
+
+```sh
+claude mcp add regreen -- regreen mcp     # Claude Code
+```
+
+[docs/MCP.md](docs/MCP.md) covers Codex, client timeouts, the four tools with examples, and the limits. [The M3 summary](docs/milestones/M3.md) walks through a test on a throwaway repository.
+
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Configuration reference](docs/CONFIG.md)
+- [Using regreen with a coding agent (MCP)](docs/MCP.md)
 - [Decisions log](docs/DECISIONS.md)
 - [Milestone M0 summary](docs/milestones/M0.md)
 - [Milestone M1 summary](docs/milestones/M1.md)
 - [Milestone M2 summary](docs/milestones/M2.md)
+- [Milestone M3 summary](docs/milestones/M3.md)
 
 ## License
 

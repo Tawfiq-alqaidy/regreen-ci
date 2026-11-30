@@ -2,7 +2,7 @@
 
 This describes the two configuration files regreen reads and the rules the policy engine applies.
 
-**Status (M1):** the code that loads and validates these files, and the policy engine that applies them, exist and are tested (`internal/config`, `internal/policy`). No command reads these files yet. `regreen verify`, `regreen init` and the MCP server arrive in M3 and M4. Until then the only way to run this code is through the Go tests; see [the M1 summary](milestones/M1.md).
+**Status (M3):** the code that loads and validates these files and the policy engine that applies them exist (`internal/config`, `internal/policy`, M1). Since M3, `regreen mcp` reads `regreen.yml` from the remote's default branch (never from the working tree), runs its `checks` and judges every fix with its `policy`; see [MCP.md](MCP.md). The per-user config is not read by any command yet. `regreen verify` and `regreen init` arrive in M4.
 
 **Limit:** the policy checks that a fix follows the rules. It cannot tell whether a fix is correct. A forbidden pattern is a literal substring, so an agent can often reword around it (see "forbidden_patterns" below). Human review before merge is part of the design.
 
@@ -50,7 +50,7 @@ A list with at least one entry. Each entry has:
 | `run` | string | yes | Not empty or blank; no NUL byte. The command that performs the check. |
 | `fix` | string | no | If present, not empty or blank; no NUL byte. A deterministic fix command. A null value counts as absent. |
 
-The commands are stored as written. The config package never runs or interprets them; running them is for a later milestone.
+The commands are stored as written. The config package never runs or interprets them. `regreen mcp` runs them through the platform shell (`/bin/sh -c` on Unix, `cmd /S /C` on Windows) in the agent's workdir, with `GH_TOKEN` and `GITHUB_TOKEN` removed from the environment, `REGREEN=1` set, no stdin, and a 10-minute limit per command. `submit_fix` runs every check's `run`; `apply_autofix` runs the failed check's `fix`, then its `run`.
 
 ### `policy` (optional)
 
@@ -67,9 +67,11 @@ The whole section may be omitted. Each key may be omitted. A key written with no
 
 The defaults are deliberately strict: a config that says nothing is still a safe config.
 
+`regreen mcp` counts attempts for `max_attempts` as the pushed fix commits (those with a `Regreen-Attempt` trailer on top of the failing commit) plus the rejected submissions it recorded locally (decision D47). An autofix commit is not an attempt.
+
 ### `edit_scope`
 
-- `files_in_errors`: a fix may change only files named in the CI failure's errors. `Evaluate` receives that list from its caller (as `Input.ErrorFiles`); it trusts the list. The code that extracts file names from CI logs is M2.
+- `files_in_errors`: a fix may change only files named in the CI failure's errors. `Evaluate` receives that list from its caller (as `Input.ErrorFiles`); it trusts the list. The code that extracts file names from CI logs is M2. `regreen mcp` takes the list from the failed steps of the commit you pushed before any regreen fix (the chain root), so the log of a later attempt cannot widen it (decision D54).
 - `any`: a fix may change any file that is not protected.
 
 With `files_in_errors` and no files named, every file is out of scope.
