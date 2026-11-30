@@ -254,8 +254,13 @@ func TestFixerErrorIsToolError(t *testing.T) {
 		if !res.IsError {
 			t.Errorf("%s: IsError = false", name)
 		}
-		if len(res.Content) == 0 || res.Content[0].(*mcp.TextContent).Text != "regreen error: boom: no such failure" {
+		if len(res.Content) != 1 || res.Content[0].(*mcp.TextContent).Text != "regreen error: boom: no such failure" {
 			t.Errorf("%s: content = %v", name, res.Content)
+		}
+		// A zero-valued output ("status": "", "attempts_remaining": 0)
+		// could be misread as a real answer.
+		if res.StructuredContent != nil {
+			t.Errorf("%s: structured content %v on a tool error", name, res.StructuredContent)
 		}
 	}
 }
@@ -330,6 +335,10 @@ func TestDescriptionsGuideTheAgent(t *testing.T) {
 		"submit_fix":    {"delimited as untrusted data", "`message` in each reason"},
 	}
 	for _, tool := range res.Tools {
+		// Tool errors carry no structured content; the schema must stay.
+		if tool.OutputSchema == nil {
+			t.Errorf("%s: no output schema", tool.Name)
+		}
 		for _, p := range append(phrases[tool.Name], "do not retry blindly more than once", "report it to the developer") {
 			if !strings.Contains(tool.Description, p) {
 				t.Errorf("%s: description lacks %q", tool.Name, p)

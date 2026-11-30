@@ -10,6 +10,7 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -205,7 +206,7 @@ func waitForCI(f Fixer) mcp.ToolHandlerFor[waitInput, waitOutput] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in waitInput) (*mcp.CallToolResult, waitOutput, error) {
 		r, err := f.WaitForCI(withProgress(ctx, req), in.Commit)
 		if err != nil {
-			return toolError(err), waitOutput{}, nil
+			return nil, waitOutput{}, toolError(err)
 		}
 		out := waitOutput{
 			Status: r.Status, Commit: r.Commit, FailedChecks: []failedCheck{},
@@ -222,7 +223,7 @@ func getFailure(f Fixer) mcp.ToolHandlerFor[failureInput, failureOutput] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in failureInput) (*mcp.CallToolResult, failureOutput, error) {
 		r, err := f.GetFailure(withProgress(ctx, req), in.FailureID)
 		if err != nil {
-			return toolError(err), failureOutput{}, nil
+			return nil, failureOutput{}, toolError(err)
 		}
 		out := failureOutput{
 			FailureID: r.FailureID, Commit: r.Commit, Check: r.Check, Command: r.Command,
@@ -291,18 +292,22 @@ func textResult(text string) *mcp.CallToolResult {
 // as a protocol error. Error text can carry untrusted output (a check's, a
 // remote's), so it gets a fixed prefix and loses control characters other
 // than newline, and is capped in size.
-func toolError(err error) *mcp.CallToolResult {
+//
+// It is returned as the handler's error, not as a result: the SDK then
+// builds the IsError result from its text alone, with no structured
+// content. A result returned with IsError would carry the zero value of the
+// output type as structuredContent ("status": "", "attempts_remaining": 0),
+// which an agent could take for a real answer. The output schema stays.
+func toolError(err error) error {
 	text, _ := failure.TrimLog(err.Error(), failure.Limits{MaxLines: 40, MaxBytes: 4000, MaxLineBytes: 1000})
-	r := textResult("regreen error: " + text)
-	r.IsError = true
-	return r
+	return errors.New("regreen error: " + text)
 }
 
 func applyAutofix(f Fixer) mcp.ToolHandlerFor[failureInput, autofixOutput] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in failureInput) (*mcp.CallToolResult, autofixOutput, error) {
 		r, err := f.ApplyAutofix(withProgress(ctx, req), in.FailureID)
 		if err != nil {
-			return toolError(err), autofixOutput{}, nil
+			return nil, autofixOutput{}, toolError(err)
 		}
 		out := autofixOutput{
 			Status: r.Status, Check: r.Check, Commit: r.Commit, RemainingErrors: r.RemainingErrors,
@@ -319,7 +324,7 @@ func submitFix(f Fixer) mcp.ToolHandlerFor[submitInput, submitOutput] {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in submitInput) (*mcp.CallToolResult, submitOutput, error) {
 		r, err := f.SubmitFix(withProgress(ctx, req), in.FailureID, in.Summary)
 		if err != nil {
-			return toolError(err), submitOutput{}, nil
+			return nil, submitOutput{}, toolError(err)
 		}
 		out := submitOutput{
 			Status: r.Status, Commit: r.Commit, Reasons: []reason{},
