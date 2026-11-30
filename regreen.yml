@@ -1,0 +1,22 @@
+# regreen.yml: how regreen checks and judges a coding agent's fix to this
+# repository. regreen reads it from the default branch only, so a change here
+# takes effect once it is merged. Reference: docs/CONFIG.md.
+
+checks:
+  - name: vet
+    run: go vet ./...
+  - name: lint
+    run: make lint
+
+policy:
+  # Agent configuration that decides what an agent may run; regreen.yml,
+  # .github and the git hook directories are always protected.
+  protected_files:
+    - .claude/settings.json
+    - .codex/rules/**
+    - .mcp.json
+  forbidden_patterns: []
+  max_changed_lines: 200
+  max_deleted_lines: 50
+  max_attempts: 2
+  edit_scope: files_in_errors
