@@ -2,7 +2,7 @@
 
 `regreen mcp` is an MCP server. Your coding agent (Claude Code, Codex, or any client that speaks the Model Context Protocol over stdio) starts it and calls its four tools when CI fails on a commit it pushed. regreen gives the agent the failure, runs the project's own fix command, and validates the agent's edits before it commits and pushes them.
 
-**The limit, plainly:** these controls guarantee that a fix follows the rules in `regreen.yml`, not that it is logically correct. A human reviews before merge; regreen never merges. The local checks are early catches: the agent runs on your machine and could push with plain git. The guarantee that cannot be bypassed locally is `regreen verify` in CI plus branch protection, which arrives in M4.
+**The limit, plainly:** these controls guarantee that a fix follows the rules in `regreen.yml`, not that it is logically correct. A human reviews before merge; regreen never merges. The local checks are early catches: the agent runs on your machine and could push with plain git. The guarantee that cannot be bypassed locally is `regreen verify` in CI plus branch protection; [ENFORCEMENT.md](ENFORCEMENT.md) sets it up.
 
 ## Before you start
 
@@ -12,6 +12,8 @@
 - **`regreen` on your `PATH`.** Build it with `make build` (it writes `bin/regreen`) or `go install github.com/Tawfiq-alqaidy/regreen-ci/cmd/regreen@latest`.
 
 `regreen mcp --help` prints a short usage text and a sample configuration.
+
+`regreen init --agent claude-code` (or `codex`) prepares the repository: a `regreen.yml` template, a pre-push hook that runs `regreen verify`, and a rule that makes the agent ask before a direct `git push`. It does not register the server; do that as below. See [ENFORCEMENT.md](ENFORCEMENT.md).
 
 ## Registering the server
 
@@ -203,7 +205,7 @@ Diagnostics go to the server's stderr, which most clients write to their own log
 ## Known limits
 
 - Fixes follow the rules; they are not proven correct. Review them.
-- The agent can bypass regreen with plain `git push`, and can reset the attempt count by pushing a commit without the `Regreen-Fix` trailer. M4 (`regreen verify` as a required check, the pre-push hook, agent permission settings from `regreen init`) closes this.
+- The agent can bypass the tools with plain `git push`. `regreen init`'s agent rule and pre-push hook make that harder locally; `regreen verify` as a required CI check catches every regreen fix commit that breaks the rules however it was pushed ([ENFORCEMENT.md](ENFORCEMENT.md)). A commit without the `Regreen-Fix` trailer is not judged by `verify` and resets the attempt count; review catches those.
 - regreen asks the remote for its branches (`git ls-remote --heads`) on every tool call, so rewriting local remote-tracking refs no longer moves a fix to another branch. The remote's URL and transport settings still come from `.git/config`, which the agent can write.
 - One server per repository: two regreen servers on the same repository do not wait for each other.
 - While a tool call runs in your own checkout, edits you make there are judged and pushed with the fix (see above).
