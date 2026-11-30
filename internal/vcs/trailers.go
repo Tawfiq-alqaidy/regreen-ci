@@ -55,7 +55,7 @@ func (r *Repo) Log(ctx context.Context, from string, limit int) ([]Commit, error
 	// trailer.separators is read from configuration the agent can write; a
 	// value without ":" would hide every trailer, so it is pinned.
 	out, err := r.git(ctx, "-c", "trailer.separators=:", "log", "--first-parent", "-z", "--max-count="+strconv.Itoa(limit),
-		logFormat, "--end-of-options", from)
+		logFormat, "--end-of-options", from, "--")
 	if err != nil {
 		return nil, err
 	}

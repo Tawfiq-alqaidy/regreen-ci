@@ -2,6 +2,8 @@ package vcs
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -228,5 +230,101 @@ func TestHooksDirAndCommonDirFromLinkedWorktree(t *testing.T) {
 	// And from the main working tree, git reports a relative ".git".
 	if c, err := tr.open().GitCommonDir(ctx); err != nil || !filepath.IsAbs(c) || !samePath(t, c, wantCommon) {
 		t.Fatalf("main common dir %q, %v", c, err)
+	}
+}
+
+// A tracked file named exactly like a commit hash must not make git read a
+// revision as an ambiguous path.
+func TestRevisionsSurviveFilesNamedLikeHashes(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t)
+	base := tr.Git("rev-parse", "HEAD")
+	tr.Write("f.txt", "x\n")
+	mid := tr.Commit("mid\n\nRegreen-Fix: a")
+	head := tr.Commit("head\n\nRegreen-Fix: b")
+	tr.Write(base, "x\n")
+	tr.Write(head, "y\n")
+	tr.Write(mid, "z\n")
+	r := tr.open()
+	ctx := context.Background()
+	if got, err := r.Range(ctx, base, head, 5); err != nil || len(got) != 2 {
+		t.Fatalf("Range: %d, %v", len(got), err)
+	}
+	if got, err := r.Log(ctx, head, 5); err != nil || len(got) != 3 {
+		t.Fatalf("Log: %d, %v", len(got), err)
+	}
+	if ch, err := r.Chain(ctx, head); err != nil || ch.Root != base {
+		t.Fatalf("Chain: %+v, %v", ch, err)
+	}
+	if got, err := r.MergeBase(ctx, base, head); err != nil || got != base {
+		t.Fatalf("MergeBase: %q, %v", got, err)
+	}
+	if _, err := r.DiffTrees(ctx, base, head); err != nil {
+		t.Fatalf("DiffTrees: %v", err)
+	}
+	if _, err := r.TreeOf(ctx, head); err != nil {
+		t.Fatalf("TreeOf: %v", err)
+	}
+	if ok, err := r.IsAncestor(ctx, base, head); err != nil || !ok {
+		t.Fatalf("IsAncestor: %v, %v", ok, err)
+	}
+	if _, err := r.ResolveCommit(ctx, head); err != nil {
+		t.Fatalf("ResolveCommit: %v", err)
+	}
+	if _, err := r.hasCommit(ctx, head); err != nil {
+		t.Fatalf("hasCommit: %v", err)
+	}
+	if _, err := r.ListFiles(ctx, head); err != nil {
+		t.Fatalf("ListFiles: %v", err)
+	}
+}
+
+// commitAt makes an empty commit with a chosen committer date. The test
+// helpers strip GIT_* variables, so this runs git directly.
+func commitAt(t *testing.T, tr *testRepo, msg, date string) string {
+	t.Helper()
+	cmd := exec.Command("git", "commit", "-q", "--allow-empty", "-m", msg) //nolint:gosec // G204: test helper
+	cmd.Dir = tr.Dir
+	cmd.Env = append(os.Environ(), "GIT_COMMITTER_DATE="+date, "GIT_AUTHOR_DATE="+date)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("commit: %v\n%s", err, out)
+	}
+	return tr.Git("rev-parse", "HEAD")
+}
+
+// Commit dates are chosen by the pusher: a child must still come before its
+// parents when its date is older.
+func TestRangeIsTopologicalDespiteDates(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t)
+	base := tr.Git("rev-parse", "HEAD")
+	x := commitAt(t, tr, "x", "2030-01-01T00:00:00Z")
+	tr.Git("checkout", "-q", "-b", "side")
+	y := commitAt(t, tr, "y", "2001-01-01T00:00:00Z")
+	tr.Git("checkout", "-q", "main")
+	tr.Git("merge", "-q", "--no-ff", "-m", "merge", "side")
+	merge := tr.Git("rev-parse", "HEAD")
+	if got := strings.Fields(plainGit(t, tr.Dir, "rev-list", merge, "^"+base)); slices.Index(got, x) > slices.Index(got, y) {
+		t.Skipf("setup: plain git already lists the child first: %v", got)
+	}
+	got, err := tr.open().Range(context.Background(), base, merge, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hashes []string
+	for _, c := range got {
+		hashes = append(hashes, c.Hash)
+	}
+	if want := []string{merge, y, x}; !slices.Equal(hashes, want) {
+		t.Fatalf("range %v, want %v", hashes, want)
+	}
+}
+
+func TestHooksDirRejectsControlCharacters(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t)
+	tr.Git("config", "core.hooksPath", "a\x1b[31mb")
+	if _, _, err := tr.open().HooksDir(context.Background()); err == nil {
+		t.Fatal("a control character in core.hooksPath must be an error")
 	}
 }

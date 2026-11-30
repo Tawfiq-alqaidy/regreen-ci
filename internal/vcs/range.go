@@ -31,9 +31,11 @@ func (r *Repo) MergeBase(ctx context.Context, a, b string) (string, error) {
 	return base, nil
 }
 
-// Range returns the commits reachable from head and not from base, newest
-// first, with every parent of each listed (it does not follow first parents
-// only, so the commits of a merged side show up). It uses the same format and
+// Range returns the commits reachable from head and not from base, with every
+// parent of each listed (it does not follow first parents
+// only, so the commits of a merged side show up). The order is topological, a
+// child always before its parents, never by commit date: dates are written by
+// whoever made the commit. It uses the same format and
 // parser as Log. More than limit commits is an error rather than a shortened
 // list: a verdict over part of a push would be wrong. base and head must be
 // full hex names.
@@ -47,10 +49,11 @@ func (r *Repo) Range(ctx context.Context, base, head string, limit int) ([]Commi
 	if limit < 1 {
 		return nil, fmt.Errorf("range: limit must be at least 1, got %d", limit)
 	}
-	// Both revisions are validated hex, so neither can be read as an option.
-	// One more than limit is asked for to tell "exactly limit" from "more".
+	// Both revisions are validated hex, so neither can be read as an option;
+	// the closing "--" keeps a file named like a hash from making them
+	// ambiguous. One more than limit is asked for to tell "exactly limit" from "more".
 	out, err := r.git(ctx, "-c", "trailer.separators=:", "log", "-z", "--max-count="+strconv.Itoa(limit+1),
-		logFormat, head, "--not", base)
+		"--topo-order", logFormat, head, "--not", base, "--")
 	if err != nil {
 		return nil, err
 	}

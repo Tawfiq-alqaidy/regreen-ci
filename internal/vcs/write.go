@@ -122,7 +122,7 @@ func (r *Repo) verifyCommit(ctx context.Context, oldHead, wantTree string) (stri
 	if err != nil {
 		return "", fmt.Errorf("read new commit: %w", err)
 	}
-	out, err := r.git(ctx, "rev-list", "--parents", "-n", "1", head)
+	out, err := r.git(ctx, "rev-list", "--parents", "-n", "1", head, "--")
 	if err != nil {
 		return "", fmt.Errorf("read parents of new commit: %w", err)
 	}

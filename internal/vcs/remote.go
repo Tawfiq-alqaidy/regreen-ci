@@ -18,7 +18,11 @@ const (
 // git ls-remote --heads. The remote answers with whatever it likes, so every
 // commit must be a full hex name and every branch a valid branch name; one bad
 // line fails the whole call instead of being skipped, since a skipped branch
-// could be the one that matters. More than 10,000 branches is an error.
+// could be the one that matters. More than 10,000 branches is an error. An
+// empty map means the remote has no branches; it is not a verdict on
+// anything. Configuration such as remote.<name>.uploadpack, core.sshCommand
+// and url.*.insteadOf is honored on purpose: it is how the developer reaches
+// the remote (decision D61).
 func (r *Repo) RemoteHeads(ctx context.Context, remote string) (map[string]string, error) {
 	if err := requireName("remote", remote); err != nil {
 		return nil, err
@@ -51,7 +55,7 @@ func (r *Repo) RemoteHeads(ctx context.Context, remote string) (map[string]strin
 			return nil, fmt.Errorf("git ls-remote: branch %q listed twice", name)
 		}
 		if len(heads) >= maxRemoteHeads {
-			return nil, fmt.Errorf("git ls-remote: more than %d branches", maxRemoteHeads)
+			return nil, fmt.Errorf("git ls-remote: more than %d branches (regreen limit)", maxRemoteHeads)
 		}
 		heads[name] = sha
 	}
