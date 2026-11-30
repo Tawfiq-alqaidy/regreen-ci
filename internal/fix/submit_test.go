@@ -1151,3 +1151,110 @@ func TestCommitFailureMessage(t *testing.T) {
 		t.Fatalf("HEAD unreadable: %v", err)
 	}
 }
+
+// The re-reviewer's probe: the grafted history with core.useReplaceRefs=true
+// in the repository config, a first submission, the config removed, a second
+// submission. Neither may push.
+func TestSubmitFixSeesThroughReplaceRefsTurnedOnInConfig(t *testing.T) {
+	t.Parallel()
+	e, c := fixEnv(t, fixConfig())
+	tr := e.tr
+	tr.Write("secrets/key", "token //nolint\n")
+	bad := fixTrailerCommit(tr, "add")
+	if err := os.Remove(filepath.Join(tr.Dir, "secrets", "key")); err != nil {
+		t.Fatal(err)
+	}
+	remove := fixTrailerCommit(tr, "remove")
+	tr.Git("replace", "--graft", remove, c)
+	tr.Git("config", "core.useReplaceRefs", "true")
+	tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "1", 1))
+	for i := range 2 {
+		res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+		if err == nil && res.Status == "pushed" {
+			t.Fatalf("submission %d pushed: %+v", i+1, res)
+		}
+		tr.Git("config", "--unset", "core.useReplaceRefs")
+		tr.Git("config", "core.useReplaceRefs", "false")
+	}
+	if remoteTip(t, tr) != c {
+		t.Fatal("pushed")
+	}
+	if out := runGit(t, tr.Origin, "log", "--all", "--format=%H"); strings.Contains(out, bad) {
+		t.Fatal("the bad commit reached the remote")
+	}
+}
+
+// An attempt committed by this process but not pushed is judged again
+// before the retry pushes it; here the base branch's policy became stricter
+// in between.
+func TestSubmitFixJudgesAnUnpushedAttemptAgain(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("the hook is a shell script")
+	}
+	e, c := fixEnv(t, lintOnlyConfig("3"))
+	tr := e.tr
+	hook := filepath.Join(tr.Dir, ".git", "hooks", "pre-push")
+	if err := os.MkdirAll(filepath.Dir(hook), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil { //nolint:gosec // G306: a hook must be executable
+		t.Fatal(err)
+	}
+	tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "1", 1))
+	if _, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix"); err == nil {
+		t.Fatal("the push was not blocked")
+	}
+	attempt := tr.Git("rev-parse", "HEAD")
+
+	// The hook goes away; the developer tightens the rules on main.
+	if err := os.Remove(hook); err != nil {
+		t.Fatal(err)
+	}
+	tr.Git("checkout", "-q", "main")
+	tr.Write("regreen.yml", strings.Replace(lintOnlyConfig("3"), "max_changed_lines: 120", "max_changed_lines: 1", 1))
+	tr.Commit("stricter")
+	tr.Git("push", "-q", "origin", "main")
+	tr.Git("checkout", "-q", "feature")
+
+	var prog progressRecorder
+	res, err := e.svc.SubmitFix(prog.ctx(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "rejected" || !hasRule(res.Reasons, policy.RuleMaxChangedLines) ||
+		!strings.Contains(res.Message, "cannot be pushed") || !strings.Contains(res.Message, "developer") {
+		t.Fatalf("result %+v", res)
+	}
+	if remoteTip(t, tr) != c || tr.Git("rev-parse", "HEAD") != attempt || e.rejections(c) != 1 || prog.count("running check") != 0 {
+		t.Fatal("pushed, moved, not counted, or checks ran")
+	}
+	// Asking again gets the same answer, counted once.
+	again, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+	if err != nil || again.Status != "rejected" || e.rejections(c) != 1 {
+		t.Fatalf("again %+v, %v, rejections %d", again, err, e.rejections(c))
+	}
+}
+
+// What is staged is what the workdir holds: an assume-unchanged entry whose
+// index blob differs from the file does not decide the committed tree.
+func TestSubmitFixStagesWhatTheWorkdirHolds(t *testing.T) {
+	t.Parallel()
+	e, _ := fixEnv(t, lintOnlyConfig("3"))
+	tr := e.tr
+	tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "1 //nolint", 1))
+	tr.Git("add", "src/a.go")
+	tr.Git("update-index", "--assume-unchanged", "src/a.go")
+	clean := strings.Replace(brokenA, "BAD", "1", 1)
+	tr.Write("src/a.go", clean)
+	res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "pushed" {
+		t.Fatalf("result %+v", res)
+	}
+	if got := runGit(t, tr.Origin, "show", res.Commit+":src/a.go"); got != strings.TrimSpace(clean) {
+		t.Fatalf("pushed src/a.go is not the workdir's file")
+	}
+}

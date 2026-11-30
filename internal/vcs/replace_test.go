@@ -136,3 +136,78 @@ func TestChainFailsAtAPlantedShallowBoundary(t *testing.T) {
 		t.Fatalf("chain %+v from a shallow boundary", ch)
 	}
 }
+
+// core.useReplaceRefs=true in the repository's own configuration turns
+// replace refs back on after GIT_NO_REPLACE_OBJECTS; the command line must
+// win over it.
+func TestReplaceRefsStayOffDespiteRepoConfig(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t)
+	base, bad, clean := hiddenHistory(tr)
+	tr.Write("g.txt", "FORBIDDEN\n")
+	withBlob := tr.Commit("add g")
+	actual := tr.Git("rev-parse", withBlob+":g.txt")
+	tr.Git("replace", "--graft", clean, base)
+	tr.Git("replace", actual, runGitInput(t, tr.Dir, "clean\n", "hash-object", "-w", "--stdin"))
+	tr.Git("config", "core.useReplaceRefs", "true")
+	if got := plainGit(t, tr.Dir, "rev-parse", clean+"^"); got != base {
+		t.Fatalf("setup: the graft does not take effect (parent %s)", got)
+	}
+	r := tr.open()
+	ctx := context.Background()
+	log, err := r.Log(ctx, clean, 5)
+	if err != nil || len(log) < 2 || !slices.Equal(log[0].Parents, []string{bad}) {
+		t.Fatalf("log %+v, %v", log, err)
+	}
+	if patch, err := r.DiffTrees(ctx, base, bad); err != nil || !strings.Contains(patch, "+FORBIDDEN") {
+		t.Fatalf("patch %q, %v", patch, err)
+	}
+	if data, _, err := r.ShowFile(ctx, withBlob, "g.txt", 1024); err != nil || string(data) != "FORBIDDEN\n" {
+		t.Fatalf("ShowFile = %q, %v", data, err)
+	}
+}
+
+// StageAll stages what the working tree holds, whatever assume-unchanged
+// and skip-worktree bits say.
+func TestStageAllClearsIndexBits(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t)
+	tr.Write("a.txt", "one\n")
+	tr.Write("b.txt", "two\n")
+	tr.Commit("files")
+	tr.Git("update-index", "--assume-unchanged", "a.txt")
+	tr.Git("update-index", "--skip-worktree", "b.txt")
+	tr.Write("a.txt", "A changed\n")
+	tr.Write("b.txt", "B changed\n")
+	r := tr.open()
+	if err := r.StageAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := r.WriteTree(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, b := tr.Git("cat-file", "-p", tree+":a.txt"), tr.Git("cat-file", "-p", tree+":b.txt"); a != "A changed" || b != "B changed" {
+		t.Fatalf("staged a=%q b=%q", a, b)
+	}
+	if v := tr.Git("ls-files", "-v", "a.txt", "b.txt"); v != "H a.txt\nH b.txt" {
+		t.Fatalf("bits left: %q", v)
+	}
+}
+
+// A skip-worktree entry whose file is absent (a sparse checkout) cannot be
+// staged truthfully: StageAll refuses rather than staging a deletion.
+func TestStageAllRefusesAnAbsentSkipWorktreeFile(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t)
+	tr.Write("b.txt", "two\n")
+	tr.Commit("file")
+	tr.Git("update-index", "--skip-worktree", "b.txt")
+	if err := os.Remove(filepath.Join(tr.Dir, "b.txt")); err != nil {
+		t.Fatal(err)
+	}
+	err := tr.open().StageAll(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "skip-worktree") {
+		t.Fatalf("err = %v", err)
+	}
+}

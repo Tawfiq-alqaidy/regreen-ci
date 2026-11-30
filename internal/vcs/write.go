@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -27,9 +28,59 @@ func noHooks() (args []string, cleanup func(), err error) {
 
 // StageAll stages every change in the working tree (git add -A from the
 // root). Ignored files stay out.
+//
+// git add skips index entries marked assume-unchanged or skip-worktree and
+// keeps whatever blob the index holds for them, so the staged tree would not
+// be the files on disk. Those bits are agent-writable; StageAll clears them
+// first. A skip-worktree entry whose file is absent (a sparse checkout) is
+// an error: staging it would record a deletion the user never made.
 func (r *Repo) StageAll(ctx context.Context) error {
+	if err := r.clearIndexBits(ctx); err != nil {
+		return err
+	}
 	_, err := r.git(ctx, "add", "-A", "--", ".")
 	return err
+}
+
+// clearIndexBits clears the assume-unchanged and skip-worktree bits of every
+// index entry. git update-index applies only one of the two flags to each
+// path it reads, so they are cleared in two runs.
+func (r *Repo) clearIndexBits(ctx context.Context) error {
+	out, err := r.git(ctx, "ls-files", "-v", "-z")
+	if err != nil {
+		return err
+	}
+	var assumed, skipped []string
+	for _, e := range strings.Split(string(out), "\x00") {
+		if len(e) < 3 || e[1] != ' ' {
+			continue
+		}
+		tag, path := e[0], e[2:]
+		// ls-files -v prints the tag in lower case for assume-unchanged
+		// entries and S (s with both bits) for skip-worktree ones.
+		if tag >= 'a' && tag <= 'z' {
+			assumed = append(assumed, path)
+		}
+		if tag == 'S' || tag == 's' {
+			if _, err := os.Lstat(filepath.Join(r.dir, filepath.FromSlash(path))); err != nil {
+				return fmt.Errorf("%q is marked skip-worktree and is not in the working tree (a sparse checkout?); "+
+					"regreen stages only full working trees", path)
+			}
+			skipped = append(skipped, path)
+		}
+	}
+	for _, run := range []struct {
+		flag  string
+		paths []string
+	}{{"--no-assume-unchanged", assumed}, {"--no-skip-worktree", skipped}} {
+		if len(run.paths) == 0 {
+			continue
+		}
+		if err := r.gitInput(ctx, strings.Join(run.paths, "\x00")+"\x00", "update-index", run.flag, "-z", "--stdin"); err != nil {
+			return fmt.Errorf("clear %s: %w", run.flag, err)
+		}
+	}
+	return nil
 }
 
 // WriteTree writes the index as a tree object and returns its hash.
@@ -79,7 +130,7 @@ func (r *Repo) Commit(ctx context.Context, wantTree string, o CommitOptions) (st
 	if o.AllowEmpty {
 		args = append(args, "--allow-empty")
 	}
-	if _, err := r.gitInput(ctx, o.Message, args...); err != nil {
+	if err := r.gitInput(ctx, o.Message, args...); err != nil {
 		return "", err
 	}
 	head, cause := r.verifyCommit(ctx, oldHead, wantTree)

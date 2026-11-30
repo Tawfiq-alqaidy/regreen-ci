@@ -92,7 +92,9 @@ var keptGitEnv = map[string]bool{
 // what a push sends. refs/replace/* and .git/info/grafts are both
 // agent-writable and would otherwise make log, diff and cat-file report other
 // parents or other content than the real objects: GIT_NO_REPLACE_OBJECTS
-// turns replace refs off (git checks only that it is set), and
+// turns replace refs off (git checks only that it is set; a repository
+// core.useReplaceRefs=true turns them back on, so gitRun also pins that on
+// the command line), and
 // GIT_GRAFT_FILE points the grafts file at the null device, an empty file
 // (gitRun silences the deprecation hint reading it would print). A planted
 // .git/shallow cannot be turned off this way without breaking real shallow
@@ -159,17 +161,17 @@ func (r *Repo) gitLimit(ctx context.Context, limit int64, args ...string) (out [
 	return r.gitRun(ctx, nil, limit, args...)
 }
 
-// gitInput runs one git command with stdin as its standard input and returns
-// its stdout, under the default cap.
-func (r *Repo) gitInput(ctx context.Context, stdin string, args ...string) ([]byte, error) {
-	out, over, err := r.gitRun(ctx, strings.NewReader(stdin), defaultStdoutCap, args...)
+// gitInput runs one git command with stdin as its standard input. Its
+// stdout is read under the default cap and discarded: no caller needs it.
+func (r *Repo) gitInput(ctx context.Context, stdin string, args ...string) error {
+	_, over, err := r.gitRun(ctx, strings.NewReader(stdin), defaultStdoutCap, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if over {
-		return nil, fmt.Errorf("git %s: output is larger than %d bytes", subcommand(args), int64(defaultStdoutCap))
+		return fmt.Errorf("git %s: output is larger than %d bytes", subcommand(args), int64(defaultStdoutCap))
 	}
-	return out, nil
+	return nil
 }
 
 // gitRun is the code that starts git; stdin is nil for every call that has
@@ -179,10 +181,20 @@ func (r *Repo) gitRun(ctx context.Context, stdin io.Reader, limit int64, args ..
 	defer cancel()
 
 	// --literal-pathspecs makes a path that starts with ":" plain text. The
-	// commit-graph is a cache of parents in an agent-writable file; git does
-	// not check it against the commits, so it is not used.
-	full := append([]string{"--literal-pathspecs", "-c", "core.quotepath=off", "-c", "core.fsmonitor=false",
-		"-c", "core.commitGraph=false", "-c", "advice.graftFileDeprecated=false"}, args...)
+	// other settings are pinned on the command line, the only place that
+	// wins over the (agent-writable) repository configuration:
+	//   - core.useReplaceRefs: a repository value of true turns replace refs
+	//     back on after GIT_NO_REPLACE_OBJECTS (see gitEnv).
+	//   - core.commitGraph, core.multiPackIndex, pack.useBitmaps: caches of
+	//     parents, object locations and reachability kept in agent-writable
+	//     files that git does not check against the objects themselves.
+	//   - core.ignoreStat, core.untrackedCache, core.fsmonitor: ways to make
+	//     git add miss changes or untracked files in the working tree.
+	full := append([]string{"--literal-pathspecs", "-c", "core.quotepath=off",
+		"-c", "core.useReplaceRefs=false",
+		"-c", "core.commitGraph=false", "-c", "core.multiPackIndex=false", "-c", "pack.useBitmaps=false",
+		"-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "-c", "core.untrackedCache=false",
+		"-c", "advice.graftFileDeprecated=false"}, args...)
 	// The arguments are built by this package from validated values; the
 	// program name is fixed.
 	cmd := exec.CommandContext(ctx, "git", full...) //nolint:gosec // G204: fixed program, arguments validated by callers

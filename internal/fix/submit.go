@@ -83,7 +83,9 @@ func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (Sub
 	if hash, ok, err := s.unpushedAttempt(ctx, fc, failureID); err != nil {
 		return SubmitResult{}, err
 	} else if ok {
-		return s.push(ctx, fc, hash)
+		// The checks already passed on this commit's tree in this process,
+		// but the policy is applied again: nothing is pushed on trust.
+		return s.verifyAndPush(ctx, fc, hash)
 	}
 
 	work := fc.work
@@ -181,7 +183,76 @@ func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (Sub
 	s.submitted[fc.repoKey+"\x00"+hash] = true
 	delete(s.lastRejected, fc.repoKey+"\x00"+fc.commit)
 	s.log.InfoContext(ctx, "fix committed", slog.String("commit", hash), slog.Int("attempt", attempt))
+	return s.verifyAndPush(ctx, fc, hash)
+}
+
+// verifyAndPush judges, with this call's own reading of git, the exact
+// commit about to be pushed and everything between it and the failing
+// commit, then pushes it. A judgement that fails is a counted rejection:
+// the attempt stays committed in the workdir, unpushed, and has to be
+// removed before anything else is submitted.
+func (s *Service) verifyAndPush(ctx context.Context, fc *fixContext, hash string) (SubmitResult, error) {
+	tree, err := fc.work.TreeOf(ctx, hash)
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("read the tree of %s: %w", hash, err)
+	}
+	sub := submission{root: fc.chain.Root, tree: tree, head: hash}
+	if last, ok := s.lastRejected[fc.repoKey+"\x00"+fc.commit]; ok && last.submission == sub {
+		return last.result, nil
+	}
+	reasons, err := s.judgePush(ctx, fc, hash, tree)
+	if err != nil {
+		return SubmitResult{}, err
+	}
+	if len(reasons) > 0 {
+		res := s.reject(ctx, fc, sub, reasons)
+		res.Message = fmt.Sprintf("The committed attempt %s cannot be pushed: judged again right before the push, it breaks the rules "+
+			"(see reasons). It stays in the workdir, unpushed. Stop: do not submit again; ask the developer to remove it "+
+			"(git reset --soft %s keeps the edits).", hash, fc.commit)
+		s.lastRejected[fc.repoKey+"\x00"+fc.commit] = rejectedSubmission{submission: sub, result: res}
+		return res, nil
+	}
 	return s.push(ctx, fc, hash)
+}
+
+// judgePush walks from hash to the failing commit (one parent and a
+// Regreen-Fix trailer on every commit, ending on the failing commit) and
+// applies the policy to each commit's cumulative diff and to hash's tree.
+func (s *Service) judgePush(ctx context.Context, fc *fixContext, hash, tree string) ([]Reason, error) {
+	log, err := fc.work.Log(ctx, hash, maxChainWalk+1)
+	if err != nil {
+		return nil, fmt.Errorf("read the history of %s: %w", hash, err)
+	}
+	var below []vcs.Commit // the commits under hash, down to the failing commit
+	linear := false
+	for i, c := range log {
+		if c.Hash == fc.commit {
+			linear = true
+			break
+		}
+		if len(c.Parents) != 1 || !c.HasFix {
+			break
+		}
+		if i > 0 {
+			below = append(below, c)
+		}
+	}
+	if !linear || hash == fc.commit {
+		return []Reason{{
+			Rule: RuleUnexpectedCommits,
+			Message: fmt.Sprintf("commit %s is not a line of regreen fix commits (each with one parent) on top of commit %s",
+				hash, fc.commit),
+		}}, nil
+	}
+	reasons, err := s.judgeCommits(ctx, fc, below, fc.attemptsUsed, tree)
+	if err != nil {
+		return nil, err
+	}
+	final, err := s.judge(ctx, fc, hash, fc.attemptsUsed)
+	if err != nil {
+		return nil, err
+	}
+	return append(reasons, final...), nil
 }
 
 // submission identifies what a SubmitFix call judged.
@@ -288,8 +359,10 @@ func (s *Service) judgeCommits(ctx context.Context, fc *fixContext, commits []vc
 
 // unpushedAttempt reports whether the workdir holds, with nothing else, the
 // attempt commit for failureID that this process made and could not push
-// (a retry after a failed push). An attempt commit regreen did not make in
-// this process is judged like any other work: the agent can write one.
+// (a retry after a failed push). Such a commit skips the checks, which
+// already passed on its tree, but not the policy: verifyAndPush judges it
+// again. An attempt commit regreen did not make in this process is judged
+// like any other work, checks included: the agent can write one.
 func (s *Service) unpushedAttempt(ctx context.Context, fc *fixContext, failureID string) (string, bool, error) {
 	if fc.historyErr != nil || fc.head == fc.commit || !s.submitted[fc.repoKey+"\x00"+fc.head] {
 		return "", false, nil
