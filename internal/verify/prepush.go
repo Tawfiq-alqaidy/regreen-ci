@@ -32,7 +32,7 @@ func (p PushedRef) Deletes() bool {
 // It is strict, because whatever runs git push can also write this input:
 // each line is exactly four fields separated by single spaces, both shas
 // are lower-case hex of the same length (40 or 64; all zeros allowed), and
-// the refs are non-empty with no space or control character. More than
+// the refs are non-empty with no space, control or format character. More than
 // 1000 lines or 1 MiB, an empty line, or anything else is an error. The
 // last line may lack its newline.
 func ParsePrePush(r io.Reader) ([]PushedRef, error) {
@@ -84,14 +84,17 @@ func parsePrePushLine(l string) (PushedRef, error) {
 	return p, nil
 }
 
-// checkRef rejects an empty ref or one with a space or control character.
+// checkRef rejects an empty ref or one with a space, control or format
+// character.
 func checkRef(ref string) error {
 	if ref == "" {
 		return errors.New("empty ref")
 	}
 	for _, r := range ref {
-		if unicode.IsSpace(r) || unicode.IsControl(r) || r == unicode.ReplacementChar {
-			return fmt.Errorf("ref %q has a space, control or invalid character", ref)
+		// Format characters (bidi overrides, zero-width) make a ref print
+		// as another name.
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == unicode.ReplacementChar {
+			return fmt.Errorf("ref %q has a space, control, format or invalid character", ref)
 		}
 	}
 	return nil

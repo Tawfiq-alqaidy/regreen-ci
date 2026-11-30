@@ -59,7 +59,9 @@ func TestParsePrePushIsStrict(t *testing.T) {
 		"non-hex sha":       "refs/heads/x " + strings.Repeat("g", 40) + " refs/heads/x " + b,
 		"empty line":        ok + "\n\n" + ok,
 		"control in ref":    "refs/heads/\x1bx " + a + " refs/heads/x " + b,
-		"unicode space":     "refs/heads/ x " + a + " refs/heads/x " + b,
+		"unicode space":     "refs/heads/\u00a0x " + a + " refs/heads/x " + b,
+		"bidi override":     "refs/heads/\u202ex " + a + " refs/heads/x " + b,
+		"zero-width space":  "refs/heads/x " + a + " refs/heads/\u200bx " + b,
 		"leading space":     " " + ok,
 		"trailing space":    ok + " ",
 	}
