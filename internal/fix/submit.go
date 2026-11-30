@@ -400,15 +400,16 @@ func (s *Service) stagedTree(ctx context.Context, fc *fixContext) (string, error
 	if err != nil {
 		return "", err
 	}
-	err = work.StageAll(wctx)
-	done()
-	if err != nil {
+	defer done()
+	if err := work.StageAll(wctx); err != nil {
 		if errors.Is(err, vcs.ErrIndexFlags) {
 			return "", indexFlagsError(fc, err)
 		}
 		return "", fmt.Errorf("stage the workdir: %w", err)
 	}
-	tree, err := work.WriteTree(ctx)
+	// git write-tree takes .git/index.lock to store the cache tree, so it
+	// is a write like the staging before it.
+	tree, err := work.WriteTree(wctx)
 	if err != nil {
 		return "", fmt.Errorf("write the tree: %w", err)
 	}

@@ -2,6 +2,7 @@ package fix
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -159,8 +160,10 @@ func TestCancelDuringASlowPrePushHook(t *testing.T) {
 			if o.err != nil || o.res.Status != "pushed" || remoteTip(t, tr) != o.res.Commit {
 				t.Fatalf("result %+v, err %v, remote tip %s", o.res, o.err, remoteTip(t, tr))
 			}
-			if _, err := os.Stat(filepath.Join(tr.Dir, ".git", "index.lock")); err == nil {
-				t.Fatal("index.lock was left behind")
+			// A push takes ref locks, not index.lock: no lock of any kind
+			// may be left anywhere under .git.
+			if locks := lockFiles(t, filepath.Join(tr.Dir, ".git")); len(locks) > 0 {
+				t.Fatalf("lock files left behind: %v", locks)
 			}
 			if s := tr.Git("status", "--porcelain"); s != "" {
 				t.Fatalf("status %q", s)
@@ -207,7 +210,26 @@ func TestCancelDuringTheChecksCommitsNothing(t *testing.T) {
 	if tr.Git("rev-parse", "HEAD") != c || remoteTip(t, tr) != c || e.rejections(c) != 0 {
 		t.Fatal("committed, pushed or counted")
 	}
-	if _, err := os.Stat(filepath.Join(tr.Dir, ".git", "index.lock")); err == nil {
-		t.Fatal("index.lock was left behind")
+	if locks := lockFiles(t, filepath.Join(tr.Dir, ".git")); len(locks) > 0 {
+		t.Fatalf("lock files left behind: %v", locks)
 	}
+}
+
+// lockFiles returns every *.lock file below dir.
+func lockFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	var locks []string
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".lock") {
+			locks = append(locks, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return locks
 }

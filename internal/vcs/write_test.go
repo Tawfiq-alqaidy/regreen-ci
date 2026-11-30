@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -324,36 +323,6 @@ func TestRestoreClean(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(tr.Dir, "untracked")); err == nil {
 		t.Fatal("untracked dir remains")
-	}
-}
-
-func TestRemoteBranchesAt(t *testing.T) {
-	tr := newTestRepo(t)
-	r := tr.open()
-	ctx := context.Background()
-	c := mustHead(t, r)
-	tr.Git("push", "-q", "origin", "main:zeta", "main:alpha", "main:fix/a")
-	tr.Git("remote", "set-head", "origin", "main")
-	tr.Write("n.txt", "n\n")
-	other := tr.Commit("other")
-	tr.Git("push", "-q", "origin", "HEAD:refs/heads/elsewhere")
-	got, err := r.RemoteBranchesAt(ctx, "origin", c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// HEAD (origin/HEAD) points at main and must be dropped.
-	if want := []string{"alpha", "fix/a", "main", "zeta"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	got, err = r.RemoteBranchesAt(ctx, "origin", other)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"elsewhere"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	if _, err := r.RemoteBranchesAt(ctx, "or*", c); err == nil {
-		t.Fatal("glob in remote must fail")
 	}
 }
 

@@ -167,8 +167,8 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 		return AutofixResult{}, s.discarded(ctx, fc, err)
 	}
 	err = work.StageAll(wctx)
-	done()
 	if err != nil {
+		done()
 		if errors.Is(err, vcs.ErrIndexFlags) {
 			// Set while the commands ran; discarding would overwrite the
 			// flagged files, so the changes are left where they are.
@@ -176,7 +176,10 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 		}
 		return AutofixResult{}, s.discarded(ctx, fc, fmt.Errorf("stage the fix command's changes: %w", err))
 	}
-	tree, err := work.WriteTree(ctx)
+	// git write-tree takes .git/index.lock to store the cache tree, so it
+	// is a write like the staging before it.
+	tree, err := work.WriteTree(wctx)
+	done()
 	if err != nil {
 		return AutofixResult{}, s.discarded(ctx, fc, fmt.Errorf("write the tree: %w", err))
 	}

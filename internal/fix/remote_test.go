@@ -2,6 +2,7 @@ package fix
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,26 +37,55 @@ func advanceRemote(t *testing.T, tr *testRepo, branch string) {
 }
 
 // Local refs pointing another branch at the failing commit and the real
-// branch away from it do not move the fix to that other branch.
-func TestWaitForCIIgnoresRewrittenTrackingRefs(t *testing.T) {
+// branch away from it do not move the fix to that other branch, though a
+// push there would fast-forward: the fix lands on the remote's feature and
+// other is left alone, whether the fix is made in place or in a worktree.
+func TestRewrittenTrackingRefsDoNotRedirectTheFix(t *testing.T) {
 	t.Parallel()
-	tr := newTestRepo(t, defaultConfig)
-	c := tr.FailingCommit("feature")
-	main := tr.Git("rev-parse", "main")
-	// On main, the upstream is not at c, so the branch comes from the
-	// remote's branches alone.
-	tr.Git("checkout", "-q", "main")
-	tr.Git("update-ref", "refs/remotes/origin/other", c)
-	tr.Git("update-ref", "refs/remotes/origin/feature", main)
+	for _, mode := range []string{modeInPlace, modeWorktree} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			tr := newTestRepo(t, fixConfig())
+			main := tr.Git("rev-parse", "main")
+			// A real branch other at an ancestor of the failing commit.
+			tr.Git("push", "-q", "origin", "main:refs/heads/other")
+			tr.Git("checkout", "-q", "-b", "feature")
+			tr.Write("src/a.go", brokenA)
+			c := tr.Commit("feat: break the build")
+			tr.Git("push", "-q", "-u", "origin", "feature")
+			if mode == modeWorktree {
+				// On main, the upstream is not at c, so the branch comes
+				// from the remote's branches alone.
+				tr.Git("checkout", "-q", "main")
+			}
+			// The agent's tampering.
+			tr.Git("update-ref", "refs/remotes/origin/other", c)
+			tr.Git("update-ref", "refs/remotes/origin/feature", main)
 
-	e := newTestEnv(t, tr)
-	e.prov.fail(c, []ci.FailedStep{failedStep("lint-1", "lint", "Run golangci-lint run")})
-	res, err := e.svc.WaitForCI(context.Background(), c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !res.Fixable || e.claim(c).Branch != "feature" {
-		t.Fatalf("result %+v, claim %+v", res, e.claim(c))
+			e := newTestEnv(t, tr)
+			e.prov.fail(c, []ci.FailedStep{failedStep("lint-1", "lint", "Run lint")}, lintLog)
+			res, err := e.svc.WaitForCI(context.Background(), c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cl := e.claim(c); !res.Fixable || cl.Branch != "feature" || cl.Mode != mode {
+				t.Fatalf("result %+v, claim %+v", res, cl)
+			}
+			fixed := strings.Replace(brokenA, "BAD", "GOOD", 1)
+			if err := os.WriteFile(filepath.Join(res.Workdir, "src", "a.go"), []byte(fixed), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			sub, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix lint")
+			if err != nil || sub.Status != "pushed" {
+				t.Fatalf("submit: %+v, %v", sub, err)
+			}
+			if got := remoteTip(t, tr); got != sub.Commit {
+				t.Fatalf("remote feature is %s, want the fix %s", got, sub.Commit)
+			}
+			if got := runGit(t, tr.Origin, "rev-parse", "refs/heads/other"); got != main {
+				t.Fatalf("remote other moved to %s", got)
+			}
+		})
 	}
 }
 
