@@ -166,7 +166,7 @@ Dependencies point one way: `cmd/regreen → mcpserver → fix → {vcs, state, 
 
 Every public method of `Service` holds one mutex for its whole duration, so tool calls run one at a time (decision D48). The mutex is per process: two regreen servers on one repository are not serialised against each other, and can race in the same checkout or worktree.
 
-**Shutting down.** The MCP SDK waits for a running tool call when `Run`'s context ends instead of cancelling it. `Service.Close` cancels a context that all of a call's work runs under (which kills its command's process group) and then waits for the call by taking the mutex, for at most 15 seconds. `regreen mcp` calls it on SIGINT or SIGTERM and again when `Run` returns after the client disconnected, before it exits (D77).
+**Shutting down.** The MCP SDK waits for a running tool call when `Run`'s context ends instead of cancelling it. `Service.Close` cancels a context that all of a call's work runs under (which kills its command's process group) and then waits for the call by taking the mutex, for at most 15 seconds. `regreen mcp` calls it on SIGINT or SIGTERM and again when `Run` returns after the client disconnected, before it exits (D77). Cancelling kills whatever command is running, including a git command that was writing, so it can leave `.git/index.lock` or a ref lock behind, or an attempt committed but not pushed; the next `submit_fix` handles the unpushed attempt, and the developer must remove a stale lock file. A regreen worktree whose claim is still valid is not checked again for sparse settings the agent planted in it; staging there refuses because of the index marks.
 
 ## Layout
 

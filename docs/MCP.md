@@ -207,7 +207,7 @@ Diagnostics go to the server's stderr, which most clients write to their own log
 - regreen finds the branch from your local remote-tracking refs. If CI failed on a commit pushed from somewhere else, run `git fetch` first. An agent that rewrites those refs can make `submit_fix` push a judged fix to another branch (never the default branch, which is read from the remote).
 - One server per repository: two regreen servers on the same repository do not wait for each other.
 - While a tool call runs in your own checkout, edits you make there are judged and pushed with the fix (see above).
-- Sparse checkout switched on in the repository's shared configuration by hand (`core.sparseCheckout` without `extensions.worktreeConfig`) cannot be fixed in a worktree; run `git sparse-checkout init` (or `set`) in your checkout to make the setting per worktree.
+- Sparse checkout switched on in the repository's shared configuration by hand (`core.sparseCheckout` without `extensions.worktreeConfig`) cannot be fixed in a worktree; to make the setting per worktree, run `git sparse-checkout init --cone` (or `--no-cone`, the mode the repository already uses) in your own checkout. It leaves the patterns unchanged. This is a step for you to run; the agent should not.
 - Only GitHub Actions on github.com.
 - The check commands run in the workdir with your user's rights, as they would in CI.
 - Windows: the Windows command runner and a Windows job in the project's CI exist, but nothing has run on Windows yet; the first CI run will show it. Processes a check command leaves running after it exits are not killed on Windows.

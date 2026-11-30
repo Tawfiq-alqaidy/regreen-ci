@@ -126,7 +126,8 @@ func (r *Repo) MakeFullCheckout(ctx context.Context) error {
 			return fmt.Errorf("sparse checkout is switched on for every working tree of this repository " +
 				"(core.sparseCheckout in the shared configuration, without extensions.worktreeConfig), so regreen cannot " +
 				"make its worktree a full checkout without changing the developer's configuration; the developer can make " +
-				"the setting per worktree by running git sparse-checkout init (or set) in their checkout")
+				"the setting per worktree by running git sparse-checkout init --cone (or --no-cone, whichever mode the " +
+				"repository already uses) in their own checkout; that is a step for the developer, not for the agent")
 		}
 		hooks, cleanup, err := noHooks()
 		if err != nil {

@@ -272,7 +272,7 @@ func (s *Service) discard(ctx context.Context, fc *fixContext) (string, error) {
 func (s *Service) discarded(ctx context.Context, fc *fixContext, cause error) error {
 	note, err := s.discard(ctx, fc)
 	if err != nil {
-		return fmt.Errorf("%w; the fix command's changes were not undone and are still in the workdir: %w", cause, err)
+		return fmt.Errorf("%w; the fix command's changes may not have been undone completely: some or all may still be in the workdir, and part may already be in the stash entry the error below names, if it names one; nothing was deleted, so report this to the developer: %w", cause, err)
 	}
 	return fmt.Errorf("%w; the fix command's changes %s", cause, note)
 }
