@@ -30,13 +30,13 @@ usage error. The report goes to stdout, diagnostics to stderr.
 
 Flags:
   --head <commit>    Full commit hash to check. Default: in GitHub Actions the
-                     pull request head from the event file, else GITHUB_SHA,
-                     else HEAD.
+                     pull request head from the event file, else GITHUB_SHA
+                     (both only in GitHub Actions), else HEAD.
   --base <commit>    Full commit hash of the base branch to read the policy
                      from. Default: the tip of the remote's default branch.
   --repo <name>      CI repository as host/owner/name, needed only when there
-                     are fix commits to judge. Default: GITHUB_REPOSITORY (on
-                     github.com), else the remote's URL.
+                     are fix commits to judge. Default: GITHUB_REPOSITORY (only
+                     in GitHub Actions; on github.com), else the remote's URL.
   --remote <name>    Remote to ask for the default branch. Default: origin.
   --pre-push         Run as a git pre-push hook: the arguments are the two that
                      git passes (the remote's name, or the URL for a push to a
@@ -45,6 +45,9 @@ Flags:
                      used and never printed. A push to a URL, or to a remote
                      with no default branch, passes only when no commit in the
                      pushed history is a regreen fix commit.
+
+GITHUB_SHA, GITHUB_EVENT_PATH and GITHUB_REPOSITORY are read only in GitHub
+Actions (when GITHUB_ACTIONS is "true"); elsewhere they are ignored.
 
 Commit hashes must be given in full, in lower case; names such as HEAD or
 abbreviations are refused.
@@ -89,8 +92,10 @@ const maxEventBytes = 4 << 20
 // runVerify implements "regreen verify".
 func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() {} // errors and usage are printed below, in one place
+	// The flag package would print a parse error itself; it is printed below,
+	// once, with the usage.
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
 	head := fs.String("head", "", "commit to check")
 	base := fs.String("base", "", "commit of the base branch")
 	repoFlag := fs.String("repo", "", "CI repository as host/owner/name")
@@ -171,7 +176,7 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			if fixedRepo != nil {
 				return *fixedRepo, nil
 			}
-			return ciRepoFor(ctx, repo, remoteName)
+			return ciRepoFor(ctx, repo, remoteName, inActions)
 		},
 		Remote: remoteName,
 		Logger: slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
@@ -216,10 +221,12 @@ func parseRepoFlag(s string) (ci.Repo, error) {
 	return ci.Repo{Host: parts[0], Owner: parts[1], Name: parts[2]}, nil
 }
 
-// ciRepoFor names the CI repository: GITHUB_REPOSITORY, else the URL of the
-// configured remote (never a URL argument).
-func ciRepoFor(ctx context.Context, repo *vcs.Repo, remote string) (ci.Repo, error) {
-	if gr := getenv("GITHUB_REPOSITORY"); gr != "" {
+// ciRepoFor names the CI repository: in GitHub Actions GITHUB_REPOSITORY,
+// else the URL of the configured remote (never a URL argument). Outside
+// Actions GITHUB_REPOSITORY is ignored, as GITHUB_SHA is: a stray value in a
+// developer's shell must not redirect the hook to another repository's CI.
+func ciRepoFor(ctx context.Context, repo *vcs.Repo, remote string, inActions bool) (ci.Repo, error) {
+	if gr := getenv("GITHUB_REPOSITORY"); inActions && gr != "" {
 		parts := strings.Split(gr, "/")
 		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 			return ci.Repo{}, errors.New("GITHUB_REPOSITORY is not owner/name")

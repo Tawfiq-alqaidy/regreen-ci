@@ -359,7 +359,7 @@ func TestVerifyRepoSources(t *testing.T) {
 		}
 		v.prov.repos = nil
 	}
-	setEnv(t, map[string]string{"GITHUB_REPOSITORY": "acme/widgets"})
+	setEnv(t, map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "acme/widgets"})
 	if code, _, stderr := execVerify(""); code != exitOK {
 		t.Fatalf("code %d: %s", code, stderr)
 	}
@@ -368,7 +368,7 @@ func TestVerifyRepoSources(t *testing.T) {
 		t.Fatalf("code %d: %s", code, stderr)
 	}
 	want(ci.Repo{Host: "ghe.example.com", Owner: "o", Name: "n"})
-	setEnv(t, map[string]string{"GITHUB_REPOSITORY": "bad"})
+	setEnv(t, map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "bad"})
 	if code, _, stderr := execVerify(""); code != exitError || !strings.HasPrefix(stderr, "regreen verify: could not verify") {
 		t.Errorf("bad GITHUB_REPOSITORY: code %d, stderr %q", code, stderr)
 	}
@@ -497,4 +497,87 @@ func TestVerifyPrePushOrdinaryPushes(t *testing.T) {
 			t.Errorf("code %d, stdout %q, stderr %q", code, stdout, stderr)
 		}
 	})
+}
+
+// GITHUB_REPOSITORY is read only in GitHub Actions, like GITHUB_SHA.
+func TestVerifyGitHubRepositoryOnlyInActions(t *testing.T) {
+	v := newVerifyRepo(t, goodFix)
+	setEnv(t, map[string]string{"GITHUB_REPOSITORY": "acme/widgets"})
+	if code, _, stderr := execVerify(""); code != exitOK {
+		t.Fatalf("code %d: %s", code, stderr)
+	}
+	if len(v.prov.repos) == 0 || v.prov.repos[0] != (ci.Repo{Host: "example.invalid", Owner: "owner", Name: "repo"}) {
+		t.Errorf("outside Actions: provider repos = %v, want the remote's", v.prov.repos)
+	}
+	// Outside Actions a malformed value is ignored too, also in the hook.
+	setEnv(t, map[string]string{"GITHUB_REPOSITORY": "bad"})
+	if code, _, stderr := execVerify(prePush(v.fix), "--pre-push", "origin", "url"); code != exitOK {
+		t.Errorf("hook with a stray GITHUB_REPOSITORY: code %d, stderr %q", code, stderr)
+	}
+}
+
+// A flag error is printed once.
+func TestVerifyFlagErrorPrintedOnce(t *testing.T) {
+	code, _, stderr := execVerify("", "--bogus")
+	if code != exitUsage || strings.Count(stderr, "bogus") != 1 {
+		t.Errorf("code %d, stderr %q", code, stderr)
+	}
+	flat := strings.Join(strings.Fields(verifyUsage), " ")
+	for _, want := range []string{"GITHUB_SHA", "GITHUB_REPOSITORY"} {
+		i := strings.Index(flat, want)
+		if i < 0 || !strings.Contains(flat[i:min(len(flat), i+60)], "only in GitHub Actions") {
+			t.Errorf("usage does not say %s is used only in GitHub Actions", want)
+		}
+	}
+}
+
+// --base names the commit whose regreen.yml is the policy, even when it is
+// not the remote's default branch.
+func TestVerifyBaseOtherThanTheDefault(t *testing.T) {
+	v := newVerifyRepo(t, goodFix)
+	vgit(t, v.dir, "checkout", "-q", "-b", "strict", v.main)
+	v.write("regreen.yml", strings.Replace(verifyTestConfig, `["nolint"]`, `["nolint", "func B"]`, 1))
+	strict := v.commit("chore: stricter policy")
+	vgit(t, v.dir, "checkout", "-q", "feat")
+	if code, stdout, _ := execVerify("", "--head", v.fix); code != exitOK || !strings.Contains(stdout, "PASS") {
+		t.Fatalf("default base: code %d, stdout %q", code, stdout)
+	}
+	code, stdout, _ := execVerify("", "--head", v.fix, "--base", strict)
+	if code != exitError || !strings.Contains(stdout, "forbidden_pattern") || strings.Contains(stdout, `(base branch "`) {
+		t.Errorf("--base strict: code %d, stdout %q; want the stricter policy to fail the fix", code, stdout)
+	}
+}
+
+// Event files of other triggers: merge_group has no pull_request, so the
+// head is GITHUB_SHA (the merge group's commit); pull_request_target has
+// one, so the head is the pull request's head, not GITHUB_SHA (which is the
+// base branch's tip there).
+func TestVerifyOtherEventShapes(t *testing.T) {
+	v := newVerifyRepo(t, badFix)
+	event := filepath.Join(t.TempDir(), "event.json")
+	write := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(event, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := func(sha string) {
+		setEnv(t, map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_EVENT_PATH": event, "GITHUB_SHA": sha, "GITHUB_REPOSITORY": "owner/repo"})
+	}
+	// merge_group: GITHUB_SHA decides. The bad fix fails, the failing commit passes.
+	write(`{"action":"checks_requested","merge_group":{"head_sha":"` + v.failing + `","head_ref":"refs/heads/gh-readonly-queue/main/pr-1","base_sha":"` + v.main + `"}}`)
+	env(v.fix)
+	if code, stdout, _ := execVerify(""); code != exitError || !strings.Contains(stdout, "FAIL") {
+		t.Errorf("merge_group with GITHUB_SHA on the bad fix: code %d, stdout %q", code, stdout)
+	}
+	env(v.failing)
+	if code, _, stderr := execVerify(""); code != exitOK {
+		t.Errorf("merge_group with GITHUB_SHA on the failing commit: code %d, stderr %q", code, stderr)
+	}
+	// pull_request_target: the pull request's head decides, GITHUB_SHA (the base tip) does not.
+	write(`{"action":"synchronize","pull_request":{"head":{"sha":"` + v.fix + `"},"base":{"sha":"` + v.main + `"}}}`)
+	env(v.main)
+	if code, stdout, _ := execVerify(""); code != exitError || !strings.Contains(stdout, "FAIL") {
+		t.Errorf("pull_request_target: code %d, stdout %q; want the head's bad fix judged", code, stdout)
+	}
 }
