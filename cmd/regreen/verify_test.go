@@ -474,7 +474,7 @@ func TestVerifyPrePushOrdinaryPushes(t *testing.T) {
 		}
 		// The same push with the fix commit in it fails closed and says why.
 		code, stdout, stderr = execVerify(prePush(v.fix), "--pre-push", url, url)
-		if code != exitError || stdout != "" || !strings.Contains(stderr, "configured remote that has a default branch") {
+		if code != exitError || stdout != "" || !strings.Contains(stderr, "An agent must not use `--no-verify`") {
 			t.Errorf("with a fix: code %d, stdout %q, stderr %q", code, stdout, stderr)
 		}
 	})

@@ -140,7 +140,7 @@ func TestPrePushWithoutABase(t *testing.T) {
 			if ok || err == nil {
 				t.Fatalf("fix commit: ok %v, out %q, err %v; want a fail-closed error", ok, out, err)
 			}
-			for _, want := range []string{"regreen fix commits", c.why, "configured remote that has a default branch"} {
+			for _, want := range []string{"regreen fix commits", c.why, "An agent must not use `--no-verify`"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("err = %v, want it to contain %q", err, want)
 				}

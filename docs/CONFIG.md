@@ -84,7 +84,7 @@ Literal matching is easy to explain and cannot be written wrongly in a way that 
 
 ### `protected_files` pattern syntax
 
-Patterns are gitignore-style, matched against repo-relative paths with `/` separators. They are case-sensitive.
+Patterns are gitignore-style, matched against repo-relative paths with `/` separators. They are case-sensitive, unlike the always-protected list: on a case-insensitive filesystem a fix commit adding `.Claude/hooks/x` is not caught by a `.claude/**` entry, yet its file lands in the same directory when checked out.
 
 - A pattern with no slash (other than a trailing one) matches a path segment at any depth: `tsconfig.json` matches `tsconfig.json` and `packages/app/tsconfig.json`.
 - A pattern with a slash in the middle is anchored at the repository root: `docs/api` matches `docs/api/v1/x.md` but not `x/docs/api`.

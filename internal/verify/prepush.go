@@ -125,8 +125,9 @@ func withoutBase(ctx context.Context, repo *vcs.Repo, head, why string, limit in
 		return Result{}, fmt.Errorf("%s, and the history could not be checked for regreen fix commits: %w", why, err)
 	}
 	if has {
-		return Result{}, fmt.Errorf("the pushed history has regreen fix commits, but %s, so there is no protected base "+
-			"branch to read the policy from; push them to a configured remote that has a default branch", why)
+		return Result{}, fmt.Errorf("this history contains regreen fix commits, but %s, so there are no rules to judge them by. "+
+			"If those fix commits are already merged on the project's main remote, they were judged there, and the developer may push once "+
+			"with `git push --no-verify`. An agent must not use `--no-verify`: it must stop and ask the developer", why)
 	}
 	return Result{OK: true, Head: head,
 		Message: "no regreen fix commits in this push (" + why + "; checked the pushed history)"}, nil

@@ -426,7 +426,7 @@ func TestHookPassesOrdinaryPushToANewRepository(t *testing.T) {
 	}
 	e.handFix(badFix)
 	out, err := gitTry(e.dev, "push", mirror, "feature")
-	if err == nil || !strings.Contains(out, "configured remote that has a default branch") {
+	if err == nil || !strings.Contains(out, "An agent must not use `--no-verify`") {
 		t.Fatalf("push of a fix commit to a new repository: err %v, output:\n%s", err, out)
 	}
 	if runs := e.hookRuns(); !slices.Equal(runs, []string{"pre-push " + mirror + " PASS", "pre-push " + mirror + " ERROR"}) {
