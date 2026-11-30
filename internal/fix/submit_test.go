@@ -2,12 +2,14 @@ package fix
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/ci"
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/policy"
@@ -63,14 +65,14 @@ var brokenA = "package src\n\nvar x = BAD\n" + strings.Repeat("// filler\n", 40)
 // fixEnv commits brokenA on branch feature, pushes it, scripts CI as failed
 // lint (log naming src/a.go) and failed test (log naming src/b.go), and runs
 // WaitForCI. The clean checkout is the workdir (in place).
-func fixEnv(t *testing.T, config string) (*testEnv, string) {
+func fixEnv(t *testing.T, config string, mods ...func(*Options)) (*testEnv, string) {
 	t.Helper()
 	tr := newTestRepo(t, config)
 	tr.Git("checkout", "-q", "-b", "feature")
 	tr.Write("src/a.go", brokenA)
 	c := tr.Commit("feat: break the build")
 	tr.Git("push", "-q", "-u", "origin", "feature")
-	e := newTestEnv(t, tr)
+	e := newTestEnv(t, tr, mods...)
 	e.prov.fail(c, []ci.FailedStep{
 		failedStep("lint-1", "lint", "Run lint"),
 		failedStep("test-2", "test", "Run test"),
@@ -433,17 +435,19 @@ func TestSubmitFixRejectionsAloneReachGaveUp(t *testing.T) {
 	t.Parallel()
 	config := lintOnlyConfig("2")
 	e, c := fixEnv(t, config)
-	e.tr.Write("secrets/key", "x\n")
 	ctx := context.Background()
-	for want := range []int{1, 0} {
+	// Each submission is different work, so none is a replay.
+	for i, want := range []int{1, 0} {
+		e.tr.Write("secrets/key", fmt.Sprintf("try %d\n", i))
 		res, err := e.svc.SubmitFix(ctx, "lint-1", "try")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.Status != "rejected" || res.AttemptsRemaining != 1-want {
-			t.Fatalf("rejection %d: %+v", want+1, res)
+		if res.Status != "rejected" || res.AttemptsRemaining != want {
+			t.Fatalf("rejection %d: %+v", i+1, res)
 		}
 	}
+	e.tr.Write("secrets/key", "try 2\n")
 	res, err := e.svc.SubmitFix(ctx, "lint-1", "try")
 	if err != nil || res.Status != "gave_up" {
 		t.Fatalf("result %+v, %v", res, err)
@@ -458,6 +462,7 @@ func TestSubmitFixRejectionsAloneReachGaveUp(t *testing.T) {
 	if _, err := e.svc.WaitForCI(ctx, c); err != nil {
 		t.Fatal(err)
 	}
+	e.tr.Write("secrets/key", "try 3\n")
 	res, err = e.svc.SubmitFix(ctx, "lint-1", "try")
 	if err != nil || res.Status != "rejected" || res.AttemptsRemaining != 1 {
 		t.Fatalf("after the reset: %+v, %v", res, err)
@@ -743,5 +748,252 @@ func TestSubmitFixPushesFromAWorktree(t *testing.T) {
 	}
 	if tr.Git("rev-parse", "HEAD") != c || tr.Git("status", "--porcelain") != "M README.md" {
 		t.Fatal("the developer's checkout changed")
+	}
+}
+
+// fixTrailerCommit commits everything in tr with a Regreen-Fix trailer for
+// lint-1, as an agent could.
+func fixTrailerCommit(tr *testRepo, subject string) string {
+	tr.t.Helper()
+	tr.Git("add", "-A")
+	tr.Git("commit", "-q", "--allow-empty", "-m", subject+"\n\nRegreen-Fix: lint-1")
+	return tr.Git("rev-parse", "HEAD")
+}
+
+// The push sends every commit, so each one is judged: a protected file with
+// a forbidden pattern added in one commit and removed in the next does not
+// reach the remote, although the final tree is clean.
+func TestSubmitFixJudgesEveryIntermediateCommit(t *testing.T) {
+	t.Parallel()
+	e, c := fixEnv(t, fixConfig())
+	tr := e.tr
+	tr.Write("secrets/key", "token //nolint\n")
+	bad := fixTrailerCommit(tr, "add")
+	if err := os.Remove(filepath.Join(tr.Dir, "secrets", "key")); err != nil {
+		t.Fatal(err)
+	}
+	fixTrailerCommit(tr, "remove")
+	tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "1", 1))
+
+	// apply_autofix will not build on that history.
+	if _, err := e.svc.ApplyAutofix(context.Background(), "lint-1"); err == nil {
+		t.Fatal("ApplyAutofix built on unjudged history")
+	}
+	tr.Git("stash", "-q")
+	_, err := e.svc.ApplyAutofix(context.Background(), "lint-1")
+	tr.Git("stash", "pop", "-q")
+	if err == nil || !strings.Contains(err.Error(), "commit "+short(bad)) {
+		t.Fatalf("ApplyAutofix: %v", err)
+	}
+
+	var prog progressRecorder
+	res, err := e.svc.SubmitFix(prog.ctx(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "rejected" || !hasRule(res.Reasons, policy.RuleProtectedFile) || !hasRule(res.Reasons, policy.RuleForbiddenPattern) {
+		t.Fatalf("result %+v", res)
+	}
+	for _, r := range res.Reasons {
+		if !strings.HasPrefix(r.Message, "commit "+short(bad)+": ") {
+			t.Fatalf("reason %+v does not name the commit", r)
+		}
+	}
+	if remoteTip(t, tr) != c || e.rejections(c) != 1 || prog.count("running check") != 0 {
+		t.Fatal("pushed, not counted, or checked")
+	}
+	if out := runGit(t, tr.Origin, "log", "--all", "--format=%H"); strings.Contains(out, bad) {
+		t.Fatal("the bad commit reached the remote")
+	}
+}
+
+// A merge commit carries other history along; a Regreen-Fix trailer does
+// not make it acceptable.
+func TestSubmitFixRejectsAMergeCommit(t *testing.T) {
+	t.Parallel()
+	e, c := fixEnv(t, fixConfig())
+	tr := e.tr
+	tr.Git("checkout", "-q", "-b", "side")
+	tr.Write("secrets/key", "x\n")
+	tr.Commit("side work")
+	tr.Git("checkout", "-q", "feature")
+	tr.Git("merge", "-q", "--no-ff", "--no-edit", "-m", "merge\n\nRegreen-Fix: lint-1", "side")
+	tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "1", 1))
+	res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "rejected" || len(res.Reasons) != 1 || res.Reasons[0].Rule != RuleUnexpectedCommits {
+		t.Fatalf("result %+v", res)
+	}
+	if remoteTip(t, tr) != c || e.rejections(c) != 1 {
+		t.Fatal("pushed or not counted")
+	}
+	if _, err := e.svc.ApplyAutofix(context.Background(), "lint-1"); err == nil {
+		t.Fatal("ApplyAutofix built on a merge")
+	}
+}
+
+// A legitimate autofix commit followed by the agent's own edits is pushed.
+func TestSubmitFixAfterAnAutofixAndEdits(t *testing.T) {
+	t.Parallel()
+	e, _ := fixEnv(t, lintOnlyConfig("3"))
+	tr := e.tr
+	auto, err := e.svc.ApplyAutofix(context.Background(), "lint-1")
+	if err != nil || auto.Status != "fixed" {
+		t.Fatalf("autofix %+v, %v", auto, err)
+	}
+	tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "GOOD // tidied", 1))
+	res, err := e.svc.SubmitFix(context.Background(), "lint-1", "tidy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "pushed" || remoteTip(t, tr) != res.Commit || tr.Git("rev-parse", res.Commit+"^") != auto.Commit {
+		t.Fatalf("result %+v", res)
+	}
+}
+
+// The same rejected work submitted again (the reply was lost) gets the same
+// answer and is counted once.
+func TestSubmitFixRepeatedRejectionIsCountedOnce(t *testing.T) {
+	t.Parallel()
+	e, c := fixEnv(t, fixConfig())
+	e.tr.Write("secrets/key", "x\n")
+	first, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Status != "rejected" || again.Status != "rejected" || again.AttemptsRemaining != first.AttemptsRemaining ||
+		len(again.Reasons) != len(first.Reasons) || e.rejections(c) != 1 {
+		t.Fatalf("first %+v\nagain %+v\nrejections %d", first, again, e.rejections(c))
+	}
+	// Different work is judged and counted.
+	e.tr.Write("secrets/key", "y\n")
+	if res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix"); err != nil || res.Status != "rejected" || e.rejections(c) != 2 {
+		t.Fatalf("result %+v, %v, rejections %d", res, err, e.rejections(c))
+	}
+}
+
+// After a restart between commit and push, the retry judges the unpushed
+// attempt again and numbers the new commit after it.
+func TestSubmitFixAfterARestartNumbersFromHead(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("the hook is a shell script")
+	}
+	e, c := fixEnv(t, lintOnlyConfig("3"))
+	tr := e.tr
+	hook := filepath.Join(tr.Dir, ".git", "hooks", "pre-push")
+	if err := os.MkdirAll(filepath.Dir(hook), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil { //nolint:gosec // G306: a hook must be executable
+		t.Fatal(err)
+	}
+	tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "1", 1))
+	if _, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix"); err == nil {
+		t.Fatal("the push was not blocked")
+	}
+	first := tr.Git("rev-parse", "HEAD")
+	if err := os.Remove(hook); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := New(e.svc.o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := restarted.SubmitFix(context.Background(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "pushed" || tr.Git("rev-parse", res.Commit+"^") != first || remoteTip(t, tr) != res.Commit {
+		t.Fatalf("result %+v", res)
+	}
+	for commit, want := range map[string]string{first: "1", res.Commit: "2"} {
+		if got := tr.Git("log", "-1", "--format=%(trailers:key=Regreen-Attempt,valueonly)", commit); got != want {
+			t.Fatalf("attempt number of %s: %q, want %s", commit, got, want)
+		}
+	}
+	if e.rejections(c) != 0 {
+		t.Fatal("counted")
+	}
+}
+
+// A check that times out is a failed check.
+func TestSubmitFixCheckTimeoutIsAFailedCheck(t *testing.T) {
+	t.Parallel()
+	config := "checks:\n" + checkLine("lint", lintRun, "") + checkLine("slow", markedHelperCommand("sleep"), "") + fixPolicy("3")
+	e, c := fixEnv(t, config, func(o *Options) { o.CommandTimeout = 1500 * time.Millisecond })
+	e.tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "1", 1))
+	res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "rejected" || len(res.Reasons) != 1 || res.Reasons[0].Rule != RuleCheckFailed ||
+		!strings.Contains(res.Reasons[0].Message, "check slow failed: it timed out after 1.5s") {
+		t.Fatalf("result %+v", res)
+	}
+	if remoteTip(t, e.tr) != c || e.rejections(c) != 1 {
+		t.Fatal("pushed or not counted")
+	}
+}
+
+// A check that moves HEAD is caught like one that changes files.
+func TestSubmitFixRejectsACheckThatMovesHead(t *testing.T) {
+	t.Parallel()
+	config := "checks:\n" + checkLine("lint", lintRun, "") + checkLine("sneaky", markedHelperCommand("commit-empty"), "") + fixPolicy("3")
+	e, c := fixEnv(t, config)
+	e.tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "1", 1))
+	res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "rejected" || len(res.Reasons) != 1 || res.Reasons[0].Rule != RuleCheckModifiedFiles {
+		t.Fatalf("result %+v", res)
+	}
+	if remoteTip(t, e.tr) != c {
+		t.Fatal("pushed")
+	}
+}
+
+// A diff larger than vcs.MaxDiffBytes is an invalid_diff rejection.
+func TestSubmitFixRejectsAnOversizedDiff(t *testing.T) {
+	t.Parallel()
+	e, c := fixEnv(t, fixConfig())
+	e.tr.Write("src/a.go", strings.Repeat(strings.Repeat("z", 63)+"\n", 9<<20/64))
+	res, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "rejected" || len(res.Reasons) != 1 || res.Reasons[0].Rule != policy.RuleInvalidDiff {
+		t.Fatalf("status %s, reasons %d", res.Status, len(res.Reasons))
+	}
+	if remoteTip(t, e.tr) != c || e.rejections(c) != 1 {
+		t.Fatal("pushed or not counted")
+	}
+}
+
+// A commit that fails after every check passed is an error, not a
+// rejection, and nothing is pushed. (A change to the index between the
+// judgement and the commit cannot be made deterministic through a check:
+// the tree is staged and compared again after the checks. A signing
+// failure exercises the same path.)
+func TestSubmitFixCommitFailureIsAnError(t *testing.T) {
+	t.Parallel()
+	e, c := fixEnv(t, lintOnlyConfig("3"))
+	tr := e.tr
+	tr.Git("config", "commit.gpgsign", "true")
+	tr.Git("config", "gpg.program", filepath.Join(t.TempDir(), "no-such-gpg"))
+	tr.Write("src/a.go", strings.Replace(brokenA, "BAD", "1", 1))
+	_, err := e.svc.SubmitFix(context.Background(), "lint-1", "fix")
+	if err == nil || !strings.Contains(err.Error(), "nothing was committed or pushed") {
+		t.Fatalf("err = %v", err)
+	}
+	if tr.Git("rev-parse", "HEAD") != c || remoteTip(t, tr) != c || e.rejections(c) != 0 {
+		t.Fatal("committed, pushed or counted")
 	}
 }

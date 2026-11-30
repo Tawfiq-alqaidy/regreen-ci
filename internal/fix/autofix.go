@@ -41,7 +41,14 @@ type AutofixResult struct {
 // with Regreen-Fix and Regreen-Autofix trailers; changes that break it are
 // discarded. Nothing is pushed and no attempt is counted. It must run before
 // any manual edit: a workdir with changes is refused, so that the agent's
-// edits never end up in the autofix commit.
+// edits never end up in the autofix commit. Commits already above the
+// failing commit must form a line of fix commits that each pass the policy;
+// otherwise it is an error.
+//
+// The commands run in the agent-writable workdir. Edits the agent writes
+// while the fix command runs end up in the autofix commit; they are still
+// judged by the policy with everything else, and what is committed is
+// exactly the tree the policy judged.
 func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -80,6 +87,22 @@ func (s *Service) ApplyAutofix(ctx context.Context, failureID string) (AutofixRe
 		return AutofixResult{}, fmt.Errorf("the workdir %s has uncommitted changes; apply_autofix runs before any manual edit, "+
 			"so that your edits never end up in the autofix commit. Call submit_fix with your edits instead, or discard them and call apply_autofix again",
 			res.Workdir)
+	}
+
+	// The autofix commit is pushed later together with everything below it,
+	// so it must not be built on history the policy has not judged.
+	commits, linear, err := s.fixCommits(ctx, fc)
+	if err != nil {
+		return AutofixResult{}, err
+	}
+	if !linear {
+		return AutofixResult{}, errors.New(unexpectedCommits(fc).Message)
+	}
+	if reasons, err := s.judgeCommits(ctx, fc, commits, 0); err != nil {
+		return AutofixResult{}, err
+	} else if len(reasons) > 0 {
+		return AutofixResult{}, fmt.Errorf("the commits above %s break the policy, so apply_autofix will not build on them:\n%s",
+			fc.commit, formatReasons(reasons))
 	}
 
 	// From here on the workdir was clean, so discarding every change only

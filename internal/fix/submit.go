@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Tawfiq-alqaidy/regreen-ci/internal/policy"
 	"github.com/Tawfiq-alqaidy/regreen-ci/internal/vcs"
 )
 
@@ -49,7 +50,16 @@ type SubmitResult struct {
 // policy of the base branch, then every configured check runs; anything
 // wrong is a rejection, which counts as an attempt. A call repeated after a
 // lost reply returns the pushed commit, and one repeated after a failed push
-// pushes the commit made before without making another.
+// pushes the commit made before without making another. Every commit between
+// the failing commit and the workdir HEAD is pushed too, so each must have
+// exactly one parent and a Regreen-Fix trailer, and each one's cumulative
+// diff must pass the policy as well. The same work submitted again after a
+// rejection gets the same rejection and is not counted twice.
+//
+// The checks run in the agent-writable workdir. They show that the judged
+// tree passes only if nothing swapped files while they ran; the tree is
+// compared before and after them for that reason. What is committed and
+// pushed is always exactly the tree the policy judged.
 func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (SubmitResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -76,13 +86,25 @@ func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (Sub
 		return s.push(ctx, fc, hash)
 	}
 
-	if fc.historyErr != nil {
-		return s.reject(ctx, fc, []Reason{{
-			Rule: RuleUnexpectedCommits,
-			Message: fmt.Sprintf("the workdir HEAD %s is not commit %s or a chain of regreen fix commits on top of it; "+
-				"do not commit yourself: move HEAD back with git reset --soft %s, keeping your edits, then call submit_fix again",
-				fc.head, fc.commit, fc.commit),
-		}}), nil
+	work := fc.work
+	tree, err := s.stagedTree(ctx, work)
+	if err != nil {
+		return SubmitResult{}, err
+	}
+	sub := submission{root: fc.chain.Root, tree: tree, head: fc.head}
+	// The same work submitted again (a reply lost after a rejection) gets
+	// the same answer and is not counted twice.
+	if last, ok := s.lastRejected[fc.repoKey+"\x00"+fc.commit]; ok && last.submission == sub {
+		s.log.InfoContext(ctx, "repeated submission; returning the earlier rejection", slog.String("commit", fc.commit))
+		return last.result, nil
+	}
+
+	commits, linear, err := s.fixCommits(ctx, fc)
+	if err != nil {
+		return SubmitResult{}, err
+	}
+	if !linear {
+		return s.reject(ctx, fc, sub, []Reason{unexpectedCommits(fc)}), nil
 	}
 	if maxAttempts := fc.cfg.Policy.MaxAttempts; fc.attemptsUsed >= maxAttempts {
 		s.log.InfoContext(ctx, "fix attempts used up", slog.String("commit", fc.commit), slog.Int("attempts_used", fc.attemptsUsed))
@@ -93,17 +115,18 @@ func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (Sub
 		}, nil
 	}
 
-	work := fc.work
-	tree, err := s.stagedTree(ctx, work)
+	// Every commit above the failing commit is pushed too, so each is
+	// judged, not only the final tree.
+	reasons, err := s.judgeCommits(ctx, fc, commits, fc.attemptsUsed)
 	if err != nil {
 		return SubmitResult{}, err
 	}
-	reasons, err := s.judge(ctx, fc, tree, fc.attemptsUsed)
+	final, err := s.judge(ctx, fc, tree, fc.attemptsUsed)
 	if err != nil {
 		return SubmitResult{}, err
 	}
-	if len(reasons) > 0 {
-		return s.reject(ctx, fc, reasons), nil
+	if reasons = append(reasons, final...); len(reasons) > 0 {
+		return s.reject(ctx, fc, sub, reasons), nil
 	}
 
 	reasons, err = s.runChecks(ctx, fc)
@@ -127,27 +150,107 @@ func (s *Service) SubmitFix(ctx context.Context, failureID, summary string) (Sub
 		})
 	}
 	if len(reasons) > 0 {
-		return s.reject(ctx, fc, reasons), nil
+		return s.reject(ctx, fc, sub, reasons), nil
 	}
 
 	headTree, err := work.TreeOf(ctx, head)
 	if err != nil {
 		return SubmitResult{}, fmt.Errorf("read the tree of the workdir HEAD: %w", err)
 	}
+	// Numbered from the workdir HEAD, so an attempt commit that was made
+	// but never pushed is not given the same number again.
+	headChain, err := work.Chain(ctx, head)
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("walk the fix chain: %w", err)
+	}
+	attempt := headChain.Attempts + 1
 	hash, err := work.Commit(ctx, tree, vcs.CommitOptions{
-		Message: BuildMessage(summary, failureID, fc.chain.Attempts+1),
+		Message: BuildMessage(summary, failureID, attempt),
 		// The autofix commits may already hold the whole fix.
 		AllowEmpty: tree == headTree,
 	})
 	if err != nil {
-		return SubmitResult{}, fmt.Errorf("commit the fix: %w", err)
+		return SubmitResult{}, fmt.Errorf("the fix passed every check, but committing it failed, so nothing was committed or pushed "+
+			"and no attempt was counted (if the workdir changed while submit_fix ran, leave it alone during the call); "+
+			"call submit_fix again: %w", err)
 	}
 	if err := s.checkParent(ctx, work, hash, head); err != nil {
 		return SubmitResult{}, err
 	}
 	s.submitted[fc.repoKey+"\x00"+hash] = true
-	s.log.InfoContext(ctx, "fix committed", slog.String("commit", hash), slog.Int("attempt", fc.chain.Attempts+1))
+	delete(s.lastRejected, fc.repoKey+"\x00"+fc.commit)
+	s.log.InfoContext(ctx, "fix committed", slog.String("commit", hash), slog.Int("attempt", attempt))
 	return s.push(ctx, fc, hash)
+}
+
+// submission identifies what a SubmitFix call judged.
+type submission struct{ root, tree, head string }
+
+// rejectedSubmission is the last rejection for a failing commit.
+type rejectedSubmission struct {
+	submission
+	result SubmitResult
+}
+
+// unexpectedCommits is the reason for a workdir history SubmitFix does not
+// accept.
+func unexpectedCommits(fc *fixContext) Reason {
+	return Reason{
+		Rule: RuleUnexpectedCommits,
+		Message: fmt.Sprintf("the workdir HEAD %s is not commit %s or a line of regreen fix commits (each with one parent) on top of it; "+
+			"do not commit yourself: move HEAD back with git reset --soft %s, keeping your edits, then call submit_fix again",
+			fc.head, fc.commit, fc.commit),
+	}
+}
+
+// fixCommits returns the commits between the failing commit and the
+// workdir HEAD, newest first. linear is false unless they form a single
+// line of commits that each have exactly one parent and a Regreen-Fix
+// trailer, ending on the failing commit. When that holds, the first-parent
+// walk is the whole of commit..HEAD: no merge brings in other history.
+func (s *Service) fixCommits(ctx context.Context, fc *fixContext) (commits []vcs.Commit, linear bool, _ error) {
+	if fc.historyErr != nil {
+		return nil, false, nil
+	}
+	if fc.head == fc.commit {
+		return nil, true, nil
+	}
+	log, err := fc.work.Log(ctx, fc.head, maxChainWalk+1)
+	if err != nil {
+		return nil, false, fmt.Errorf("read the workdir history: %w", err)
+	}
+	for _, c := range log {
+		if c.Hash == fc.commit {
+			return commits, true, nil
+		}
+		if len(c.Parents) != 1 || !c.HasFix {
+			return nil, false, nil
+		}
+		commits = append(commits, c)
+	}
+	return nil, false, nil
+}
+
+// judgeCommits applies the policy to each commit's cumulative diff from the
+// failing commit, since the push sends every one of them. A commit that
+// brings the tree back to the failing commit's is not a violation by itself.
+// Each reason names the commit it is about.
+func (s *Service) judgeCommits(ctx context.Context, fc *fixContext, commits []vcs.Commit, attemptsUsed int) ([]Reason, error) {
+	var out []Reason
+	for _, c := range commits {
+		reasons, err := s.judge(ctx, fc, c.Hash, attemptsUsed)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range reasons {
+			if r.Rule == policy.RuleEmptyDiff {
+				continue
+			}
+			r.Message = "commit " + short(c.Hash) + ": " + r.Message
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
 // unpushedAttempt reports whether the workdir holds, with nothing else, the
@@ -222,7 +325,8 @@ func (s *Service) checkParent(ctx context.Context, work *vcs.Repo, hash, parent 
 		return fmt.Errorf("read the new commit: %w", err)
 	}
 	if len(log) != 1 || len(log[0].Parents) != 1 || log[0].Parents[0] != parent {
-		return fmt.Errorf("the new commit %s is not on top of %s; HEAD moved while submit_fix ran. Call submit_fix again", hash, parent)
+		return fmt.Errorf("the new commit %s is not directly on top of %s because HEAD moved while submit_fix ran; nothing was pushed "+
+			"and no attempt was counted. Leave the workdir alone during the call, check its history, and call submit_fix again", hash, parent)
 	}
 	return nil
 }
@@ -255,7 +359,7 @@ func (s *Service) pushedResult(fc *fixContext, hash string) SubmitResult {
 // reject counts a rejected submission and builds its result. The index is
 // left staged and the edits stay in the workdir, so the agent can revise
 // them.
-func (s *Service) reject(ctx context.Context, fc *fixContext, reasons []Reason) SubmitResult {
+func (s *Service) reject(ctx context.Context, fc *fixContext, sub submission, reasons []Reason) SubmitResult {
 	if _, err := s.o.State.AddRejection(fc.repoKey, fc.chain.Root); err != nil {
 		// The count is a soft limit the agent could reset anyway; the
 		// rejection itself still stands.
@@ -276,5 +380,6 @@ func (s *Service) reject(ctx context.Context, fc *fixContext, reasons []Reason) 
 		res.Message = fmt.Sprintf("The fix was rejected (see reasons); nothing was committed or pushed. Next: revise your edits inside the "+
 			"workdir %s, then call submit_fix again. %d attempt(s) remain.", fc.claim.Workdir, remaining)
 	}
+	s.lastRejected[fc.repoKey+"\x00"+fc.commit] = rejectedSubmission{submission: sub, result: res}
 	return res
 }

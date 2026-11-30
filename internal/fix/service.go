@@ -88,6 +88,10 @@ type Service struct {
 	// again; an attempt commit found in a workdir but not made here may be
 	// the agent's own forgery.
 	submitted map[string]bool
+	// lastRejected is the last rejected submission per repoKey+failing
+	// commit, so that the same work submitted again (a lost reply) is not
+	// counted twice.
+	lastRejected map[string]rejectedSubmission
 }
 
 // New checks o, fills in defaults and returns a Service. It creates the
@@ -134,6 +138,7 @@ func New(o Options) (*Service, error) {
 		statuses:       map[string]ci.CommitStatus{},
 		rootFiles:      map[string][]string{},
 		submitted:      map[string]bool{},
+		lastRejected:   map[string]rejectedSubmission{},
 	}, nil
 }
 

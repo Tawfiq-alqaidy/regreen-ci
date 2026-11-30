@@ -216,3 +216,20 @@ func TestApplyAutofixRefusesABadFailureID(t *testing.T) {
 		t.Fatal("accepted")
 	}
 }
+
+// A fix command whose diff is too large for git is discarded as invalid.
+func TestApplyAutofixDiscardsAnOversizedDiff(t *testing.T) {
+	t.Parallel()
+	config := "checks:\n" + checkLine("lint", lintRun, markedHelperCommand("write-big", "src/a.go")) + fixPolicy("3")
+	e, c := fixEnv(t, config)
+	res, err := e.svc.ApplyAutofix(context.Background(), "lint-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "unchanged" || res.Commit != "" || !strings.Contains(res.Message, policy.RuleInvalidDiff) {
+		t.Fatalf("result %+v", res)
+	}
+	if e.tr.Git("rev-parse", "HEAD") != c || e.tr.Git("status", "--porcelain") != "" {
+		t.Fatal("the changes were kept")
+	}
+}

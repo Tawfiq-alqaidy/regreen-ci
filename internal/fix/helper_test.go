@@ -151,6 +151,23 @@ func runHelper(mode string, args []string) int {
 		_ = os.WriteFile(args[0], []byte(args[1]), 0o600) //nolint:gosec // G703: test helper
 		time.Sleep(time.Minute)
 		return 0
+	case "write-big":
+		// args: file. Writes 9 MiB of short lines, more than vcs.MaxDiffBytes.
+		line := strings.Repeat("y", 63) + "\n"
+		if err := os.WriteFile(args[0], []byte(strings.Repeat(line, 9<<20/64)), 0o600); err != nil { //nolint:gosec // G703: test helper
+			fmt.Println(err)
+			return 1
+		}
+		return 0
+	case "commit-empty":
+		// Moves HEAD of the working tree it runs in.
+		cmd := exec.Command("git", "-c", "user.name=check", "-c", "user.email=check@example.invalid", //nolint:gosec // G204: test helper
+			"-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "--no-verify", "-m", "a check committed")
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			return 1
+		}
+		return 0
 	case "write-file-later":
 		time.Sleep(1500 * time.Millisecond)
 		_ = os.WriteFile(args[0], []byte("too late"), 0o600) //nolint:gosec // G703: test helper writes the marker the test named
