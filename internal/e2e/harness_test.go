@@ -314,6 +314,7 @@ func newEnv(t *testing.T, config string) *env {
 	writeFile(t, dev, "README.md", "hello\n")
 	writeFile(t, dev, "notes.txt", tenLines)
 	writeFile(t, dev, "other.txt", "other\n")
+	writeFile(t, dev, "local.cfg", "default\n")
 	git(t, dev, "add", "-A")
 	git(t, dev, "commit", "-q", "-m", "initial")
 	git(t, dev, "push", "-q", "-u", "origin", "main")
@@ -654,4 +655,19 @@ func hasRule(reasons []reasonOut, rule string) (reasonOut, bool) {
 		}
 	}
 	return reasonOut{}, false
+}
+
+// sameDir reports whether a and b are the same directory, with symlinks
+// resolved.
+func sameDir(t *testing.T, a, b string) bool {
+	t.Helper()
+	ra, err := filepath.EvalSymlinks(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := filepath.EvalSymlinks(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ra == rb
 }

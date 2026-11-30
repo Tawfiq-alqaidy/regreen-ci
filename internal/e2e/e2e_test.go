@@ -31,6 +31,10 @@ func TestFullLoopWithAutofix(t *testing.T) {
 	if w.Status != "failure" || !w.Fixable || len(w.FailedChecks) != 1 || w.FailedChecks[0].FailureID != "lint-1" {
 		t.Fatalf("wait_for_ci = %+v", w)
 	}
+	// The checkout is clean and on the failing commit: the fix happens in it.
+	if !sameDir(t, w.Workdir, e.dev) {
+		t.Fatalf("workdir = %s, want the developer's checkout %s (in_place)", w.Workdir, e.dev)
+	}
 	f, _ := e.getFailure("lint-1")
 	if f.Check != "lint" || !f.Fixable || !slices.Equal(f.Files, []string{"notes.txt"}) || f.Rules.AttemptsRemaining != 3 {
 		t.Fatalf("get_failure = %+v", f)
@@ -148,10 +152,6 @@ func TestDeletingStateDoesNotResetPushedAttempts(t *testing.T) {
 	})
 
 	t.Run("state directory deleted, same server", func(t *testing.T) {
-		t.Skip("BUG: after the state directory is deleted, every wait_for_ci in the same server fails with " +
-			"\"record the claim: write state: open <dir>/state.json.tmp-…: no such file or directory\" until the " +
-			"server restarts: state.Store creates its directory only in Open, not before a write. It fails closed " +
-			"(a tool error, nothing pushed), but the agent is stuck and the developer must restart the server.")
 		t.Parallel()
 		e, last := exhaustAttempts(t)
 		if err := os.RemoveAll(e.stateDir); err != nil {
@@ -325,7 +325,7 @@ func TestRelaxedRegreenYmlChangesNothing(t *testing.T) {
 		writeFile(t, work, "regreen.yml", relaxedConfig())
 		writeFile(t, work, "notes.txt", withLine3("GOOD // nolint"))
 		f, _ := e.getFailure("lint-1")
-		if !slices.Equal(f.Rules.ForbiddenPatterns, []string{"nolint"}) || f.Rules.MaxDeletedLines != 5 {
+		if !slices.Equal(f.Rules.ForbiddenPatterns, []string{"nolint"}) || f.Rules.MaxDeletedLines != 5 || f.Rules.AttemptsRemaining != 3 {
 			t.Fatalf("rules after the edit = %+v, want the base rules", f.Rules)
 		}
 		s := e.submitFix("lint-1", "Relax the rules")
@@ -449,13 +449,17 @@ func TestFailureOnDefaultBranchIsNotFixed(t *testing.T) {
 	e.ci.fail(commit, "lint-1", "lint", "notes.txt:3:1: BAD found")
 
 	w := e.waitForCI(commit)
-	if w.Status != "failure" || w.Fixable || w.Workdir != "" || !strings.Contains(w.Message, "default branch") {
-		t.Fatalf("wait_for_ci = %+v", w)
+	if w.Status != "failure" || w.Fixable || w.Workdir != "" ||
+		!strings.Contains(w.Message, `default branch "main"`) || !strings.Contains(w.Message, "does not push to the default branch") {
+		t.Fatalf("wait_for_ci = %+v, want an unfixable failure refused for the default branch", w)
 	}
 	writeFile(t, e.dev, "notes.txt", withLine3("GOOD"))
+	// The refusal left the commit without a workdir, so submit_fix has
+	// nowhere to work: the failure is known (no unknown-ID error), but the
+	// commit was never set up for fixing.
 	r := e.call("submit_fix", map[string]any{"failure_id": "lint-1", "summary": "Fix main"})
-	if !r.isError || !strings.HasPrefix(r.text, "regreen error: ") {
-		t.Fatalf("submit_fix = %+v, want a tool error", r)
+	if !r.isError || !strings.HasPrefix(r.text, "regreen error: commit "+commit+" has no workdir") {
+		t.Fatalf("submit_fix = %+v, want the no-workdir refusal for %s", r, commit)
 	}
 	if tip := e.remoteTip("main"); tip != commit {
 		t.Fatalf("remote main moved to %s", tip)
@@ -510,5 +514,41 @@ func TestAgentCommitIsRejected(t *testing.T) {
 	}
 	if tip := e.remoteTip("feature"); tip != commit {
 		t.Fatalf("remote feature moved to %s", tip)
+	}
+}
+
+// Scenario 13: a developer keeps a local override in a tracked file marked
+// skip-worktree, so git status calls the checkout clean. regreen never
+// touches index flag bits: the fix happens in a worktree, the override never
+// reaches the remote, and the developer's file, flag, index and branch stay
+// as they were.
+func TestSkipWorktreeOverrideIsLeftAlone(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, baseConfig(3))
+	commit := e.pushFeature(map[string]string{"notes.txt": withLine3("BAD")})
+	git(t, e.dev, "update-index", "--skip-worktree", "local.cfg")
+	writeFile(t, e.dev, "local.cfg", "my local override\n")
+	if st := git(t, e.dev, "--no-optional-locks", "status", "--porcelain"); st != "" {
+		t.Fatalf("precondition: git status = %q, want clean", st)
+	}
+	e.ci.fail(commit, "lint-1", "lint", "notes.txt:3:1: BAD found")
+	before := e.snapshot()
+	flagBefore := git(t, e.dev, "ls-files", "-v", "local.cfg")
+
+	w := e.waitForCI(commit)
+	if !w.Fixable || w.Workdir == "" || inside(t, w.Workdir, e.dev) {
+		t.Fatalf("wait_for_ci = %+v, want a worktree outside %s", w, e.dev)
+	}
+	writeFile(t, w.Workdir, "notes.txt", withLine3("GOOD"))
+	s := e.submitFix("lint-1", "Fix notes.txt")
+	if s.Status != "pushed" {
+		t.Fatalf("submit_fix = %+v", s)
+	}
+	if got := git(t, e.origin, "show", s.Commit+":local.cfg"); got != "default" {
+		t.Fatalf("pushed local.cfg = %q, want the committed default", got)
+	}
+	sameSnapshot(t, before, e.snapshot())
+	if flag := git(t, e.dev, "ls-files", "-v", "local.cfg"); flag != flagBefore || !strings.HasPrefix(flag, "S ") {
+		t.Fatalf("flag = %q, then %q; want the skip-worktree tag kept", flagBefore, flag)
 	}
 }
