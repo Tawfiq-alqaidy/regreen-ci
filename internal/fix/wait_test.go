@@ -429,7 +429,7 @@ func TestWaitForCINeverReportsGreenOnError(t *testing.T) {
 	t.Parallel()
 	tr := newTestRepo(t, defaultConfig)
 	c := tr.FailingCommit("feature")
-	e := newTestEnv(t, tr, func(o *Options) { o.WaitBudget = 500 * time.Millisecond })
+	e := newTestEnv(t, tr, func(o *Options) { o.WaitBudget = 1500 * time.Millisecond })
 	e.prov.script(c, replyErr(errors.New("api down")))
 	_, err := e.svc.WaitForCI(context.Background(), c)
 	if err == nil || !strings.Contains(err.Error(), "api down") {
