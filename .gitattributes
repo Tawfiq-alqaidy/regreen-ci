@@ -1,0 +1,6 @@
+# Keep line endings as LF on every platform. On Windows, git's default
+# conversion to CRLF changed the bytes of test fixtures and made tests that
+# read them fail.
+* text=auto eol=lf
+# Test fixtures are compared byte for byte: never convert them.
+**/testdata/** -text
