@@ -38,6 +38,14 @@ const (
 // closeWait bounds how long Close waits for the call in flight.
 const closeWait = 15 * time.Second
 
+// Timeouts of the git steps that write (see writeContext). They replace the
+// call's cancellation, so they are generous: a slow disk, a large index or a
+// pre-push hook must not be cut off half-way.
+const (
+	gitWriteTimeout = 2 * time.Minute
+	pushTimeout     = 5 * time.Minute
+)
+
 const (
 	// defaultRemote is used when the current branch has no upstream (A10).
 	defaultRemote = "origin"
@@ -198,6 +206,29 @@ func (s *Service) callContext(ctx context.Context) (context.Context, context.Can
 	}
 }
 
+// uncancelled returns the context a git step that writes runs under: ctx
+// without its cancellation, ended only by the timeout d. Cancelling a call
+// (Close, or a client that disconnects) kills whatever runs under the call's
+// context; git killed half-way through a write leaves .git/index.lock or a
+// ref lock that the developer must remove by hand, or a half-made stash,
+// commit or worktree. Such a step is short next to a check command, so it is
+// let finish.
+func uncancelled(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), d)
+}
+
+// writeContext is uncancelled for a step that starts a new write: once the
+// call is cancelled, it starts nothing and returns the context's error, so
+// that a cancelled call stops between writes instead of going on to commit
+// or push.
+func writeContext(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, fmt.Errorf("the call was cancelled: %w", err)
+	}
+	wctx, done := uncancelled(ctx, d)
+	return wctx, done, nil
+}
+
 type progressKey struct{}
 
 // WithProgress returns a context whose calls report progress to f instead of
@@ -244,6 +275,67 @@ type target struct {
 	remote string
 	ciRepo ci.Repo
 	key    string // ciRepo.String(); the key of the state file
+	// heads is the remote's branches, asked for at most once per call.
+	heads *remoteHeads
+}
+
+// remoteHeads is the branches of a remote as the remote itself reports them
+// (git ls-remote --heads), asked for on first use and kept for the rest of
+// one tool call. Local remote-tracking refs are never read for this: the
+// agent can rewrite them to point a fix at another branch, and they can be
+// stale (D78). The answer is not kept across calls, because the remote
+// changes between them.
+type remoteHeads struct {
+	repo   *vcs.Repo
+	remote string
+	asked  bool
+	heads  map[string]string
+	err    error
+}
+
+// get returns the remote's branches, asking the remote on the first call
+// only. A failure is kept too, so that a call never asks twice.
+func (h *remoteHeads) get(ctx context.Context) (map[string]string, error) {
+	if !h.asked {
+		h.asked = true
+		h.heads, h.err = h.repo.RemoteHeads(ctx, h.remote)
+		if h.err != nil {
+			h.err = fmt.Errorf("list the branches of remote %q: %w", h.remote, h.err)
+		}
+	}
+	return h.heads, h.err
+}
+
+// branchesAt returns the remote's branches whose tip is commit, sorted.
+func (h *remoteHeads) branchesAt(ctx context.Context, commit string) ([]string, error) {
+	heads, err := h.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for branch, tip := range heads {
+		if tip == commit {
+			out = append(out, branch)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// tipIs reports whether branch exists on the remote with commit as its tip.
+func (h *remoteHeads) tipIs(ctx context.Context, branch, commit string) (bool, error) {
+	heads, err := h.get(ctx)
+	if err != nil {
+		return false, err
+	}
+	tip, ok := heads[branch]
+	return ok && tip == commit, nil
+}
+
+// forget drops the kept answer, so that the next use asks the remote again.
+// It is called after this call pushed, since the answer no longer holds.
+func (h *remoteHeads) forget() {
+	h.asked, h.heads, h.err = false, nil, nil
 }
 
 // target finds the remote: the upstream remote of the current branch, else
@@ -272,7 +364,10 @@ func (s *Service) target(ctx context.Context) (target, error) {
 	if err != nil {
 		return target{}, fmt.Errorf("remote %q: %w", remote, err)
 	}
-	return target{remote: remote, ciRepo: repo, key: repo.String()}, nil
+	return target{
+		remote: remote, ciRepo: repo, key: repo.String(),
+		heads: &remoteHeads{repo: s.o.Repo, remote: remote},
+	}, nil
 }
 
 // baseConfig reads regreen.yml from the remote's default branch as a git
@@ -538,16 +633,6 @@ func (s *Service) checkoutTracks(ctx context.Context, remote, branch string) boo
 	return err == nil && ok && upRemote == remote && upBranch == branch
 }
 
-// branchAt reports whether the remote-tracking branch remote/branch points
-// at commit.
-func (s *Service) branchAt(ctx context.Context, remote, branch, commit string) (bool, error) {
-	branches, err := s.o.Repo.RemoteBranchesAt(ctx, remote, commit)
-	if err != nil {
-		return false, fmt.Errorf("list the branches at %s: %w", commit, err)
-	}
-	return slices.Contains(branches, branch), nil
-}
-
 // usableWorkdir reports whether a claim's workdir can be used again for
 // commit: it passes validWorkdir, commit is still the tip of the claim's
 // branch, and the workdir's HEAD is commit or a fix of it.
@@ -559,7 +644,8 @@ func (s *Service) usableWorkdir(ctx context.Context, t target, c state.Claim, co
 	if err != nil {
 		return false
 	}
-	if at, err := s.branchAt(ctx, c.Remote, c.Branch, commit); err != nil || !at {
+	// c.Remote is t.remote, checked above, so t.heads is its branches.
+	if at, err := t.heads.tipIs(ctx, c.Branch, commit); err != nil || !at {
 		return false
 	}
 	work := s.o.Repo.At(dir)
@@ -575,7 +661,8 @@ func (s *Service) usableWorkdir(ctx context.Context, t target, c state.Claim, co
 type fixContext struct {
 	repoKey      string
 	ciRepo       ci.Repo
-	commit       string // the failing commit being fixed
+	heads        *remoteHeads // the claim's remote's branches, for this call
+	commit       string       // the failing commit being fixed
 	claim        state.Claim
 	work         *vcs.Repo // the claim's workdir
 	chain        vcs.Chain // Chain(commit)
@@ -674,7 +761,7 @@ func (s *Service) resolve(ctx context.Context, failureID string) (*fixContext, e
 		// A HEAD that is not a fix of commit is never the pushed fix.
 		tipHead = commit
 	}
-	alreadyPushed, err := s.checkTip(ctx, work, claim, failureID, commit, tipHead)
+	alreadyPushed, err := s.checkTip(ctx, t.heads, work, claim, failureID, commit, tipHead)
 	if err != nil {
 		return nil, err
 	}
@@ -709,6 +796,7 @@ func (s *Service) resolve(ctx context.Context, failureID string) (*fixContext, e
 	return &fixContext{
 		repoKey:       t.key,
 		ciRepo:        t.ciRepo,
+		heads:         t.heads,
 		commit:        commit,
 		claim:         claim,
 		work:          work,
@@ -725,15 +813,16 @@ func (s *Service) resolve(ctx context.Context, failureID string) (*fixContext, e
 }
 
 // checkTip makes sure a failure of commit is still the one to fix: commit
-// must be the tip of the claim's branch on the remote. An unpushed fix
+// must be the tip of the claim's branch on the remote, as the remote itself
+// reports it in heads (never a local remote-tracking ref). An unpushed fix
 // commit in the workdir leaves the tip at commit and passes. Once a fix has
 // been pushed, failures of commit are stale: fixing them again would count
 // attempts from commit and miss the pushed fix. The one exception is the
 // failure the pushed fix was for, when the workdir HEAD is that pushed
 // attempt: its commit is returned, so that a submit_fix retried after a lost
 // reply can report it instead of fixing again.
-func (s *Service) checkTip(ctx context.Context, work *vcs.Repo, claim state.Claim, failureID, commit, head string) (alreadyPushed string, _ error) {
-	at, err := s.branchAt(ctx, claim.Remote, claim.Branch, commit)
+func (s *Service) checkTip(ctx context.Context, heads *remoteHeads, work *vcs.Repo, claim state.Claim, failureID, commit, head string) (alreadyPushed string, _ error) {
+	at, err := heads.tipIs(ctx, claim.Branch, commit)
 	if err != nil {
 		return "", err
 	}
@@ -741,7 +830,7 @@ func (s *Service) checkTip(ctx context.Context, work *vcs.Repo, claim state.Clai
 		return "", nil
 	}
 	if head != commit {
-		atHead, err := s.branchAt(ctx, claim.Remote, claim.Branch, head)
+		atHead, err := heads.tipIs(ctx, claim.Branch, head)
 		if err != nil {
 			return "", err
 		}

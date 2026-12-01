@@ -2,7 +2,7 @@
 
 This describes the two configuration files regreen reads and the rules the policy engine applies.
 
-**Status (M3):** the code that loads and validates these files and the policy engine that applies them exist (`internal/config`, `internal/policy`, M1). Since M3, `regreen mcp` reads `regreen.yml` from the remote's default branch (never from the working tree), runs its `checks` and judges every fix with its `policy`; see [MCP.md](MCP.md). The per-user config is not read by any command yet. `regreen verify` and `regreen init` arrive in M4.
+**Status (M4):** the code that loads and validates these files and the policy engine that applies them exist (`internal/config`, `internal/policy`, M1). Since M3, `regreen mcp` reads `regreen.yml` from the remote's default branch (never from the working tree), runs its `checks` and judges every fix with its `policy`; see [MCP.md](MCP.md). Since M4, `regreen verify` judges every regreen fix commit of a push with the `policy` of the same file, read from the same place (it does not run the `checks`; CI does), and `regreen init` writes a template of this file when none exists; see [ENFORCEMENT.md](ENFORCEMENT.md). Of the per-user config, only `agent` is read, by `regreen init`.
 
 **Limit:** the policy checks that a fix follows the rules. It cannot tell whether a fix is correct. A forbidden pattern is a literal substring, so an agent can often reword around it (see "forbidden_patterns" below). Human review before merge is part of the design.
 
@@ -67,11 +67,11 @@ The whole section may be omitted. Each key may be omitted. A key written with no
 
 The defaults are deliberately strict: a config that says nothing is still a safe config.
 
-`regreen mcp` counts attempts for `max_attempts` as the pushed fix commits (those with a `Regreen-Attempt` trailer on top of the failing commit) plus the rejected submissions it recorded locally (decision D47). An autofix commit is not an attempt.
+`regreen mcp` counts attempts for `max_attempts` as the pushed fix commits (those with a `Regreen-Attempt` trailer on top of the failing commit) plus the rejected submissions it recorded locally (decision D47). An autofix commit is not an attempt. `regreen verify` counts only the pushed attempt commits below each fix commit (it has no local record); a fix commit is allowed while that count is below `max_attempts` (D84).
 
 ### `edit_scope`
 
-- `files_in_errors`: a fix may change only files named in the CI failure's errors. `Evaluate` receives that list from its caller (as `Input.ErrorFiles`); it trusts the list. The code that extracts file names from CI logs is M2. `regreen mcp` takes the list from the failed steps of the commit you pushed before any regreen fix (the chain root), so the log of a later attempt cannot widen it (decision D54).
+- `files_in_errors`: a fix may change only files named in the CI failure's errors. `Evaluate` receives that list from its caller (as `Input.ErrorFiles`); it trusts the list. The code that extracts file names from CI logs is M2. `regreen mcp` takes the list from the failed steps of the commit you pushed before any regreen fix (the chain root), so the log of a later attempt cannot widen it (decision D54). `regreen verify` reads the same logs from GitHub and fails closed when it cannot (D81).
 - `any`: a fix may change any file that is not protected.
 
 With `files_in_errors` and no files named, every file is out of scope.
@@ -84,7 +84,7 @@ Literal matching is easy to explain and cannot be written wrongly in a way that 
 
 ### `protected_files` pattern syntax
 
-Patterns are gitignore-style, matched against repo-relative paths with `/` separators. They are case-sensitive.
+Patterns are gitignore-style, matched against repo-relative paths with `/` separators. They are case-sensitive, unlike the always-protected list: on a case-insensitive filesystem a fix commit adding `.Claude/hooks/x` is not caught by a `.claude/**` entry, yet its file lands in the same directory when checked out.
 
 - A pattern with no slash (other than a trailing one) matches a path segment at any depth: `tsconfig.json` matches `tsconfig.json` and `packages/app/tsconfig.json`.
 - A pattern with a slash in the middle is anchored at the repository root: `docs/api` matches `docs/api/v1/x.md` but not `x/docs/api`.
@@ -211,7 +211,7 @@ regreen.yml must contain exactly one YAML document
 
 A per-user file, separate from the repository. It holds preferences that should not live in a shared repo.
 
-**Status:** its shape is provisional until M6, the first milestone that uses it (decision D20). Nothing reads it yet.
+**Status:** its shape is provisional until M6 (decision D20). Since M4, `regreen init` reads `agent` when it is run without `--agent`; nothing reads `watch` yet.
 
 Location: `regreen/config.yml` inside the directory Go's `os.UserConfigDir` reports:
 
@@ -242,3 +242,5 @@ An invalid file is reported like this, where `<path>` stands for the file's full
 <path>: agent: "gemini" must be one of claude-code, codex, other
 <path>: watch.delivery: "loud" must be one of notify, session, headless
 ```
+
+`regreen init` does not stop on an invalid user config: it warns on stderr and goes on without it. An `agent` value it does not know (such as `gemini` above) is treated as `other`, with a warning that says so, so `init` writes no agent files and prints the hint for other agents.

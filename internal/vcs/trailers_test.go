@@ -181,3 +181,43 @@ func TestLogAndChainIgnoreHostileTrailerConfig(t *testing.T) {
 		t.Fatalf("Chain = %+v, %v", ch, err)
 	}
 }
+
+func TestHistoryHasFix(t *testing.T) {
+	t.Parallel()
+	tr := newTestRepo(t)
+	r := tr.open()
+	plain := tr.Commit("plain")
+	if has, err := r.HistoryHasFix(bg, plain, 10); err != nil || has {
+		t.Fatalf("plain history: %v, %v", has, err)
+	}
+	// A fix commit on a merged side branch is found too: every parent is
+	// walked, not only first parents.
+	tr.Git("checkout", "-q", "-b", "side")
+	tr.Commit("fix\n\n" + TrailerFix + ":")
+	tr.Git("checkout", "-q", "main")
+	tr.Commit("main moves on")
+	tr.Git("merge", "-q", "--no-ff", "-m", "merge side", "side")
+	merged := tr.Git("rev-parse", "HEAD")
+	if has, err := r.HistoryHasFix(bg, merged, 10); err != nil || !has {
+		t.Fatalf("fix on a merged side: %v, %v", has, err)
+	}
+	// The trailer key is matched without regard to case, as Log does.
+	tr.Git("checkout", "-q", "-b", "lower", plain)
+	lower := tr.Commit("fix\n\nregreen-fix: x")
+	if has, err := r.HistoryHasFix(bg, lower, 10); err != nil || !has {
+		t.Fatalf("lower-case trailer: %v, %v", has, err)
+	}
+	// More commits than the limit is an error, never a "no".
+	if _, err := r.HistoryHasFix(bg, plain, 1); err == nil {
+		t.Fatal("over the limit must be an error")
+	}
+	if has, err := r.HistoryHasFix(bg, plain, 2); err != nil || has {
+		t.Fatalf("exactly the limit: %v, %v", has, err)
+	}
+	if _, err := r.HistoryHasFix(bg, "HEAD", 10); err == nil {
+		t.Fatal("a non-hex head must be an error")
+	}
+	if _, err := r.HistoryHasFix(bg, plain, 0); err == nil {
+		t.Fatal("limit 0 must be an error")
+	}
+}

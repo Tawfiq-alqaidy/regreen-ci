@@ -73,6 +73,8 @@ func TestFullLoopWithAutofix(t *testing.T) {
 	if got := git(t, e.origin, "show", s.Commit+":notes.txt"); got != strings.TrimSpace(withLine3("GOOD")) {
 		t.Fatalf("pushed notes.txt = %q", got)
 	}
+	// regreen verify, as CI runs it, agrees with submit_fix on both commits.
+	e.expectVerifyOK()
 
 	e.ci.script(s.Commit, ci.StatusSuccess)
 	if w := e.waitForCI(s.Commit); w.Status != "success" {
@@ -116,6 +118,7 @@ func TestAgentEditLoopWithoutFixCommand(t *testing.T) {
 	if pushed.hash != s.Commit || pushed.trailers["Regreen-Attempt"] != "1" || !slices.Equal(pushed.parents, []string{commit}) {
 		t.Fatalf("pushed commit = %+v", pushed)
 	}
+	e.expectVerifyOK()
 }
 
 // Scenario 3 (hardening row "agent resets the attempt counter by deleting
@@ -211,6 +214,10 @@ func exhaustAttempts(t *testing.T) (*env, string) {
 	if c := e.remoteCommitAt(second.Commit); c.trailers["Regreen-Attempt"] != "2" {
 		t.Fatalf("second attempt trailers = %v", c.trailers)
 	}
+
+	// Both attempts pass regreen verify: the second is judged against the
+	// first, whose CI failed.
+	e.expectVerifyOK()
 
 	e.ci.fail(second.Commit, "lint-3", "lint", log)
 	e.failure(second.Commit)
@@ -432,6 +439,7 @@ func TestDeveloperCheckoutIsLeftAlone(t *testing.T) {
 			t.Fatalf("remote feature = %+v", c)
 		}
 		sameSnapshot(t, before, e.snapshot())
+		e.expectVerifyOK()
 	}
 
 	t.Run("dirty tree", func(t *testing.T) {

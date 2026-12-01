@@ -31,7 +31,7 @@ func (r *Repo) DiffTrees(ctx context.Context, base, head string) (string, error)
 		"-c", "diff.suppressBlankEmpty=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
 		"diff-tree", "-r", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
 		"--no-relative", "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/",
-		"--full-index", "--end-of-options", base, head)
+		"--full-index", "--end-of-options", base, head, "--")
 	if err != nil {
 		return "", err
 	}

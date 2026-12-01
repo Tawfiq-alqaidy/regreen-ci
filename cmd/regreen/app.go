@@ -21,8 +21,8 @@ Usage:
 
 Commands:
   mcp       Run the MCP server over stdio for a coding agent
-  verify    Check a pushed change against the repository policy (for CI) (planned)
-  init      Set up regreen.yml, the pre-push hook, and agent permission hints (planned)
+  verify    Check a pushed change against the repository policy (for CI)
+  init      Set up regreen.yml, the pre-push hook, and agent permission hints
   watch     Watch CI for manually pushed commits (planned)
   version   Print the regreen version
   help      Show this help
@@ -39,9 +39,7 @@ var readBuildInfo = debug.ReadBuildInfo
 // the milestone that delivers it. Entries move out of this map as the
 // milestones land.
 var plannedCommands = map[string]string{
-	"verify": "M4",
-	"init":   "M4",
-	"watch":  "M6",
+	"watch": "M6",
 }
 
 // run executes the CLI and returns the process exit code. It takes its
@@ -64,6 +62,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return exitOK
 	case "mcp":
 		return runMCP(args[1:], stdin, stdout, stderr)
+	case "verify":
+		return runVerify(args[1:], stdin, stdout, stderr)
+	case "init":
+		return runInit(args[1:], stdout, stderr)
 	default:
 		if milestone, ok := plannedCommands[cmd]; ok {
 			_, _ = fmt.Fprintf(stderr, "regreen %s: not implemented yet (planned for milestone %s)\n", cmd, milestone)

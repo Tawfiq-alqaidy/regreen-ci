@@ -132,3 +132,19 @@ func TestLoadUserNamesTheFileOnce(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// An unknown agent is told apart from other problems, also next to them.
+func TestLoadUserUnknownAgentError(t *testing.T) {
+	for _, content := range []string{"agent: gemini\n", "agent: gemini\nwatch:\n  delivery: carrier-pigeon\n"} {
+		_, err := LoadUser(context.Background(), writeUser(t, content))
+		ua, ok := errors.AsType[*UnknownAgentError](err)
+		if !ok || ua.Agent != "gemini" {
+			t.Errorf("%q: err = %v, want an UnknownAgentError for gemini", content, err)
+		}
+	}
+	if _, err := LoadUser(context.Background(), writeUser(t, "agent: [x]\n")); err == nil {
+		t.Error("a non-string agent loaded")
+	} else if _, ok := errors.AsType[*UnknownAgentError](err); ok {
+		t.Errorf("a non-string agent is not an unknown agent: %v", err)
+	}
+}

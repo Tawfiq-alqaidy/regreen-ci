@@ -1,0 +1,29 @@
+# regreen.yml: how regreen checks and judges a coding agent's fix.
+# regreen reads this file from the default branch, so it has no effect until
+# it is merged there. Docs: docs/CONFIG.md
+
+checks:
+  # Replace this check with the command that runs your project's lint, build
+  # or tests. Add more checks as further list entries.
+  - name: lint
+    run: make lint
+
+policy:
+  # Extra files an agent may never change (patterns; regreen.yml, .github and
+  # the git hook directories are always protected). The agents' own
+  # directories hold settings, hooks and commands that can run or steer an
+  # agent, so they are protected whole.
+  protected_files:
+    - .claude/**
+    - .codex/**
+    - .mcp.json
+  # Text a fix may not add to any file, for example "eslint-disable".
+  forbidden_patterns: []
+  # Most lines a fix may add plus delete.
+  max_changed_lines: 200
+  # Most lines a fix may delete.
+  max_deleted_lines: 50
+  # How many fix attempts are allowed before the agent must stop.
+  max_attempts: 2
+  # files_in_errors: only files named in the CI failure; any: any unprotected file.
+  edit_scope: files_in_errors

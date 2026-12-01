@@ -43,3 +43,32 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - run: go build ./cmd/regreen
+
+  # regreen checks its own fix commits (self-hosting). This runs the pull
+  # request's own build of regreen, which is weaker than a pinned release: a
+  # pull request can change verify itself. See docs/ENFORCEMENT.md.
+  verify:
+    name: regreen verify
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # verify needs the full history: the base branch and every commit
+          # of the pull request.
+          fetch-depth: 0
+          # This job builds and runs the pull request's code; keep the token
+          # out of the checkout's git configuration while it does. The
+          # repository is public, so verify's git ls-remote origin needs no
+          # credentials.
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go run ./cmd/regreen verify
+        env:
+          GH_TOKEN: ${{ github.token }}

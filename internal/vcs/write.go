@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"slices"
-	"sort"
 	"strings"
 )
 
@@ -122,7 +121,7 @@ func (r *Repo) verifyCommit(ctx context.Context, oldHead, wantTree string) (stri
 	if err != nil {
 		return "", fmt.Errorf("read new commit: %w", err)
 	}
-	out, err := r.git(ctx, "rev-list", "--parents", "-n", "1", head)
+	out, err := r.git(ctx, "rev-list", "--parents", "-n", "1", head, "--")
 	if err != nil {
 		return "", fmt.Errorf("read parents of new commit: %w", err)
 	}
@@ -255,33 +254,4 @@ func (r *Repo) stashTip(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("git rev-parse: %w", err)
 	}
 	return hash, nil
-}
-
-// RemoteBranchesAt lists the remote-tracking branches of remote whose tip is
-// commit, without the refs/remotes/<remote>/ prefix and without HEAD,
-// sorted.
-func (r *Repo) RemoteBranchesAt(ctx context.Context, remote, commit string) ([]string, error) {
-	// A remote name is a valid ref component, so it holds no glob characters.
-	if err := requireBranch("remote", remote); err != nil {
-		return nil, err
-	}
-	if err := requireHex("commit", commit); err != nil {
-		return nil, err
-	}
-	prefix := "refs/remotes/" + remote + "/"
-	out, err := r.git(ctx, "for-each-ref", "--format=%(refname)", "--points-at="+commit, prefix)
-	if err != nil {
-		return nil, err
-	}
-	var names []string
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		name, ok := strings.CutPrefix(line, prefix)
-		if !ok || name == "" || name == "HEAD" {
-			continue
-		}
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names, nil
 }
